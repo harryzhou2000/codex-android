@@ -165,12 +165,12 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 }
 
 fun Exception.display() = (message ?: javaClass.simpleName).take(400)
-data class Opened(val asset: Asset, val origin: String, val revision: Long = 0)
+data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false)
 data class Approval(val id: Any, val method: String, val params: Json)
 
 class SessionState(
     val app: Workspace, val host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
-    initialAccount: RemoteAccount? = null, initialHome: String? = null
+    initialAccount: RemoteAccount? = null, private val initialHome: String? = null
 ) {
     var remote by mutableStateOf(initialRemote)
         private set
@@ -208,6 +208,20 @@ class SessionState(
     var folder by mutableStateOf("")
     var entries by mutableStateOf(listOf<Entry>())
     var directoryBusy by mutableStateOf(false)
+    var fileProject by mutableStateOf<ThreadRow?>(null)
+    var extraFolders by mutableStateOf(emptySet<String>())
+        private set
+    private val folderLock = Mutex()
+    private val folders get() = projects.defaultFolders(fileProject ?: chat?.row, host, initialHome) + extraFolders
+    fun readable(path: String) = remote?.readRoot(path, folders) != null
+    private suspend fun updateFolders(change: (Set<String>) -> Set<String>) {
+        folderLock.withLock {
+            val next = change(extraFolders)
+            withContext(Dispatchers.IO) { vault.saveFolders(host, next) }
+            extraFolders = next
+        }
+    }
+    fun forgetFolder(path: String) = job { updateFolders { it - path } }
     data class FolderRequest(val path: String, val accept: () -> Unit)
     var folderRequest by mutableStateOf<FolderRequest?>(null)
         private set
@@ -222,8 +236,10 @@ class SessionState(
         folderRequest = FolderRequest(safe) {
             dismissFolder()
             if (connection === remote && online) {
-                connection.allowFolder(safe)
-                next()
+                job {
+                    updateFolders { it + safe }
+                    if (safe in extraFolders && connection === remote && online) next()
+                }
             }
         }
     }
@@ -258,6 +274,9 @@ class SessionState(
     }
     fun load() {
         job {
+            folderLock.withLock {
+                extraFolders = withContext(Dispatchers.IO) { vault.folders(host) }
+            }
             projects = withContext(Dispatchers.IO) {
                 Projects(vault.read("projects")?.let { JSONArray(it).objects().map(Project::from) }.orEmpty())
             }
@@ -519,7 +538,7 @@ class SessionState(
         entries = emptyList()
         directoryBusy = true
         try {
-            val data = withContext(Dispatchers.IO) { connection.list(path) }
+            val data = withContext(Dispatchers.IO) { connection.list(path, folders) }
             if (serial == browseRequest && remote === connection) entries = data
         } finally { if (serial == browseRequest) directoryBusy = false }
     }
@@ -545,8 +564,8 @@ class SessionState(
         dropConnection()
         scope.cancel()
     }
-    fun show(asset: Asset, origin: String = "", refresh: Boolean = false) {
-        app.viewer = Opened(asset, origin, if (refresh) System.nanoTime() else 0)
+    fun show(asset: Asset, origin: String = "", refresh: Boolean = false, play: Boolean = false) {
+        app.viewer = Opened(asset, origin, if (refresh) System.nanoTime() else 0, play)
     }
 
     fun resolve(ref: String, cwd: String): String {
@@ -577,13 +596,29 @@ class SessionState(
                     checkNotNull(HistoryParser(vault).media(url, "image").asset)
                 } else {
                     checkNotNull(remote?.takeIf { online }) { "Offline and not yet cached" }
-                        .fetch(key, vault, maxSize) { ensureActive() }
+                        .fetch(key, vault, maxSize, folders) { ensureActive() }
                 }
             }
             vault.bind(key, asset)
             asset
         }
     }
+    suspend fun preview(path: String?, asset: Asset?, video: Boolean): MediaPreview? = withContext(Dispatchers.IO) {
+        val key = asset?.digest ?: path ?: return@withContext null
+        mediaLocks[key.hashCode() and 63].withLock {
+            MediaPreview.cached(vault, key)?.let { return@withContext it }
+            mediaTransfers.withPermit {
+                val local = asset?.let(vault::resolve)
+                val info = if (local != null) MediaPreview.extract(video) { setDataSource(local.path) }
+                    else if (path != null && online && readable(path))
+                        remote?.preview(path, video, folders) { ensureActive() }
+                    else null
+                if (info != null && (!video || info.poster != null)) info.cache(vault, key)
+                info
+            }
+        }
+    }
+
     var download by mutableStateOf<Asset?>(null)
 
     fun link(ref: String, base: String, id: String = "", force: Boolean = false,
@@ -599,7 +634,7 @@ class SessionState(
                 val cached = withContext(Dispatchers.IO) { vault.lookup(path) }
                 if (cached != null) { display(cached); return@transfer }
             }
-            if (online && !path.startsWith("image-ref:") && remote?.readRoot(path) == null) {
+            if (online && !path.startsWith("image-ref:") && !readable(path)) {
                 requestFolder(path.substringBeforeLast('/', "")) { link(ref, base, id, force, onLoaded) }
                 return@transfer
             }

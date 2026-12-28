@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -51,15 +52,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         }
     }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(chat, lifecycle, chat.queueOnly, chat.locked, chat.queuedRemotely) {
-        if (chat.queueOnly && (chat.locked || chat.queuedRemotely)) {
+    LaunchedEffect(chat, lifecycle, state.online, chat.joined) {
+        if (state.online && !chat.joined) {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                 while (true) {
                     delay(6000)
-                    if (!chat.sending && !chat.loading && state.app.viewer == null) {
-                        chat.loadQueue()
-                        chat.history(older = false, follow = true)
-                    }
+                    if (state.app.viewer == null) chat.followOwner()
                 }
             }
         }
@@ -74,7 +72,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     }
     LaunchedEffect(latest?.id) {
         if (latest?.role == "user" && latest.client.isNotBlank() && latest.delivery.isNotBlank() ||
-            chat.queueOnly && atEnd && !list.isScrollInProgress) list.scrollToItem(0)
+            atEnd && !list.isScrollInProgress) list.scrollToItem(0)
     }
     Column(Modifier.fillMaxSize()) {
         Line(Modifier.padding(horizontal = 4.dp)) {
@@ -151,6 +149,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 Icon(IconSet.KeyboardArrowDown, "Latest", Modifier.padding(10.dp))
             }
         }
+        chat.activity?.let { label ->
+            Text(label, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                color = colors.onSurfaceVariant, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         state.approvals.firstOrNull { it.params.str("threadId") == chat.id }?.let { approval ->
             Button({ panel = "Request" }, Modifier.fillMaxWidth().padding(horizontal = 15.dp)) { Text("Review pending request") }
         }
@@ -211,6 +213,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         if (running) CircularProgressIndicator(Modifier.padding(start = 6.dp).size(14.dp), strokeWidth = 2.dp)
     }
 }
+
+private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("Copy", 24.dp, 24.dp, 24f, 24f).apply {
+    path(stroke = SolidColor(Color.Black), strokeLineWidth = 1.7f) {
+        moveTo(9f, 7f); lineTo(19f, 7f); lineTo(19f, 21f); lineTo(7f, 21f); lineTo(7f, 7f); close()
+        moveTo(4f, 16f); lineTo(3f, 16f); lineTo(3f, 3f); lineTo(15f, 3f); lineTo(15f, 4f)
+    }
+}.build()
 
 @Composable fun MessageRow(chat: Chat, message: Message) {
     val state = chat.state
@@ -280,20 +289,31 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         return
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Column(Modifier.fillMaxWidth(if (user) .91f else 1f)) {
-            Column((if (user) Modifier.clip(shape).background(colors.surfaceContainer).padding(14.dp) else Modifier)
-                .fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                message.parts.forEach { part ->
+        Column(Modifier.fillMaxWidth(if (user) .90f else 1f),
+            horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+            val photos = if (user) message.parts.filter { it.isPhoto } else emptyList()
+            if (photos.isNotEmpty()) {
+                PhotoStrip { photos.forEach { Embed(chat, it) } }
+                if (photos.size < message.parts.size) Spacer(Modifier.height(6.dp))
+            }
+            val body = message.parts.filterNot { user && it.isPhoto }
+            val bubble = user && body.any { it.text.isNotBlank() }
+            Column(if (bubble) Modifier.clip(shape).background(colors.surfaceContainer)
+                .padding(horizontal = 14.dp, vertical = 10.dp) else Modifier,
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                body.forEach { part ->
                     if (part.text.isNotBlank()) Markdown(chat, part.text)
                     if (part.ref.isNotBlank() || part.asset != null) Embed(chat, part)
                 }
                 if (message.delivery.isNotEmpty()) Sub(message.delivery)
             }
             Row(Modifier.align(if (user) Alignment.End else Alignment.Start)) {
+                if (!user && message.text.isNotBlank()) Icon(copyIcon, "Copy response",
+                    Modifier.size(30.dp).clip(CircleShape).clickable { context.copyValue(message.text) }.padding(7.dp),
+                    tint = colors.onSurfaceVariant)
                 Box {
-                    Text(if (user) "You  ···" else "Codex  ···",
-                        Modifier.clickable { menu = true }.padding(vertical = 6.dp, horizontal = 4.dp),
-                        color = colors.onSurfaceVariant, fontSize = 12.sp)
+                    Icon(IconSet.MoreVert, "Message options", Modifier.size(30.dp).clip(CircleShape)
+                        .clickable { menu = true }.padding(6.dp), tint = colors.onSurfaceVariant)
                     DropdownMenu(menu, { menu = false }) {
                         DropdownMenuItem({ Text("Copy Markdown") }, { context.copyValue(message.text); menu = false })
                         if (message.text.isNotEmpty()) DropdownMenuItem({ Text("Open as document") }, {

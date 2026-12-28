@@ -15,6 +15,8 @@ fun String.cleanName(): String = substringBefore('?').substringBefore('#').subst
 fun mediaType(name: String, hint: String = ""): String =
     when (name.cleanName().substringAfterLast('.').lowercase()) {
         "png" -> "image/png"
+        "bmp" -> "image/bmp"
+        "heif" -> "image/heif"
         "jpg", "jpeg" -> "image/jpeg"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
@@ -42,6 +44,15 @@ data class Draft(val text: String = "", val files: List<Asset> = emptyList())
 class Vault(private val root: File, private val budget: Long = 512L shl 20) {
     private val blobs = File(root, "content").apply { mkdirs() }
     private val index = File(root, "index").apply { mkdirs() }
+    // The vault already partitions by profile, host key, account and Codex home.
+    // A changed profile boundary must not inherit older extra folders.
+    fun folders(host: Host): Set<String> = read("folders/${host.root}")?.let { data ->
+        JSONArray(data).strings().mapNotNull(RemotePath::grantable).toSet()
+    }.orEmpty()
+    fun saveFolders(host: Host, folders: Set<String>) {
+        save("folders/${host.root}", JSONArray(folders.toList()).toString())
+    }
+
     private val draftFile = File(root, "drafts")
     private val drafts = if (draftFile.isFile) Json(draftFile.readText()) else Json()
     private val draftLock = Any()

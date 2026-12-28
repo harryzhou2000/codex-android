@@ -1,6 +1,8 @@
 package io.github.harryzhou2000.codex
 
 import android.graphics.Bitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import kotlinx.coroutines.runBlocking
 import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
@@ -78,9 +80,10 @@ class ReaderUiTest {
         ui.onNodeWithContentDescription("Send message").performClick()
         waitFor(hasContentDescription("sent.png"))
         ui.onNodeWithContentDescription("sent.png").assertIsDisplayed()
-        ui.onNodeWithContentDescription("Download file").assertIsDisplayed()
-        ui.onNodeWithContentDescription("Expand file").performClick()
+        ui.onNodeWithContentDescription("Download file").assertDoesNotExist()
+        ui.onNodeWithContentDescription("sent.png").performClick()
         waitFor(hasContentDescription("Close viewer"))
+        ui.onNodeWithText("Download").assertIsDisplayed()
     }
 
     @Test fun foldedActionsKeepTheirDetails() {
@@ -200,6 +203,40 @@ class ReaderUiTest {
         }
     }
 
+    @Test fun compactMediaAndActivity() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("media") == "1")
+        val chat = start()
+        val vault = chat.state.vault
+        for (name in listOf("landscape.jpg", "coast.jpg", "demo.mp4", "music.mp3")) {
+            val asset = ui.activity.cacheDir.resolve(name).inputStream().use { vault.ingest(it, name) }
+            vault.bind("/example/$name", asset)
+        }
+        val markdown = "![Video](demo.mp4)\n\n![music.mp3](music.mp3)\n\n" +
+            "![First photo](landscape.jpg)\n\n![Second photo](coast.jpg)"
+        fun event(method: String, params: Json) = ui.runOnIdle { runBlocking { chat.event(method, params) } }
+        ui.runOnIdle { chat.messages = listOf(Message("demo", "assistant", listOf(Part(markdown)), "work")) }
+        event("turn/started", obj("turn" to obj("id" to "work", "status" to "inProgress")))
+        waitFor(hasText("Thinking"))
+        waitFor(hasContentDescription("Video thumbnail"))
+        waitFor(hasContentDescription("First photo"))
+        waitFor(hasContentDescription("Second photo"))
+        ui.onAllNodesWithContentDescription("Expand file").assertCountEquals(2)
+        ui.onAllNodesWithContentDescription("Download file").assertCountEquals(2)
+        val first = ui.onNodeWithContentDescription("First photo").getUnclippedBoundsInRoot()
+        val second = ui.onNodeWithContentDescription("Second photo").getUnclippedBoundsInRoot()
+        assertEquals(first.top, second.top)
+        assertTrue(second.left > first.right)
+        ui.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
+            ui.activity.cacheDir.resolve("media-layout.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        event("item/started", obj("turnId" to "work", "item" to obj("id" to "cmd",
+            "type" to "commandExecution", "status" to "inProgress", "command" to "test")))
+        waitFor(hasText("Running test"))
+        event("turn/completed", obj("turn" to obj("id" to "work", "status" to "completed")))
+        ui.onNodeWithText("Running test").assertDoesNotExist()
+        ui.onNodeWithText("Thinking").assertDoesNotExist()
+    }
+
     @Test fun mediaPlayback() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("fixtures") == "1")
         val chat = start()
@@ -215,13 +252,16 @@ class ReaderUiTest {
             }
             ui.onNodeWithContentDescription("Send message").performClick()
             val label = if (name.endsWith(".mp4")) "Play video" else "Play audio"
-            waitFor(hasText(label))
-            ui.onAllNodesWithText(label).onFirst().performScrollTo().performClick()
+            waitFor(hasContentDescription(label))
+            if (name.endsWith(".mp4")) waitFor(hasContentDescription("Video thumbnail"))
+            ui.onNodeWithContentDescription("Download file").assertExists()
+            ui.onNodeWithContentDescription("Expand file").assertExists()
+            ui.onNodeWithContentDescription(label).performScrollTo().performClick()
             ui.waitUntil(14000) {
-                ui.runOnUiThread {
+                if (name.endsWith(".mp4")) ui.runOnUiThread {
                     val player = findPlayer(ui.activity.window.decorView)?.player
                     player?.playbackState == Player.STATE_READY && player.currentPosition > 0L
-                }
+                } else ui.onAllNodesWithText("0:01 /", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
         }
     }

@@ -36,17 +36,16 @@ import java.util.Locale
 
 @Composable fun WorkspaceScreen(state: SessionState) {
     val chat = state.chat
-    var files by remember { mutableStateOf(false) }
-    var fileProject by remember { mutableStateOf<ThreadRow?>(null) }
+    var files by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     fun openFiles(row: ThreadRow?) {
-        fileProject = row
+        state.fileProject = row
         files = true
     }
     var options by remember { mutableStateOf(false) }
     var create by remember { mutableStateOf(false) }
     val context = LocalContext.current
     BackHandler { when {
-        files -> files = false
+        files -> { files = false; state.fileProject = null }
         chat != null -> state.pop()
         else -> state.app.disconnect()
     } }
@@ -75,7 +74,7 @@ import java.util.Locale
             Glyph(IconSet.Close, "Stop forwarding") { state.stopRelay() }
         }
     }
-    if (files) Explorer(state, fileProject) { files = false }
+    if (files) Explorer(state, state.fileProject) { files = false; state.fileProject = null }
     else if (chat != null) key(chat.id) {
         Conversation(chat, { state.pop() }, { openFiles(chat.row) }, { options = true })
     } else {
@@ -193,6 +192,16 @@ import java.util.Locale
         var size by remember { mutableLongStateOf(0L) }
         LaunchedEffect(Unit) { size = withContext(Dispatchers.IO) { state.vault.bytes() } }
         Sub("Media cache · ${size.pretty()} of 512 MiB")
+        if (!state.demo) {
+            Text("Readable folders", fontWeight = FontWeight.SemiBold)
+            Sub(state.host.root.ifBlank { "Current project, session, uploads and generated images" })
+            state.extraFolders.forEach { folder ->
+                Line {
+                    Sub(RemotePath.native(folder), Modifier.weight(1f))
+                    TextButton({ state.forgetFolder(folder) }) { Text("Revoke") }
+                }
+            }
+        }
         if (state.online) {
             var url by remember { mutableStateOf("") }
             Field(url, "http://localhost:3000/path") { url = it }
@@ -253,7 +262,7 @@ fun Long.pretty() = when {
     val candidate = project?.let { state.projects.fileRoot(it) }
     val root = if (project == null) allowed else
         allowed?.let { state.projects.fileRoot(project, it) }
-            ?: candidate?.takeIf { state.remote?.readRoot(it) != null }
+            ?: candidate?.takeIf { state.readable(it) }
     var current by remember(root) { mutableStateOf(root.orEmpty()) }
     fun navigate(path: String) {
         if (root != null && RemotePath.within(root, path)) {

@@ -17,6 +17,21 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     var sending by mutableStateOf(false)
     var cursor by mutableStateOf("")
     var active by mutableStateOf("")
+    private var progressItem = ""
+    private var progress by mutableStateOf("")
+    val activity: String? get() {
+        if (!state.online && !state.demo || active.isBlank()) return null
+        if (row.status == "active · approval") return "Waiting for approval"
+        if (row.status == "active · input") return "Waiting for input"
+        if (progress.isNotBlank()) return progress
+        val latest = messages.lastOrNull { it.turn == active }
+        return when {
+            latest?.role == "command" && latest.delivery == "inProgress" -> "Running ${latest.text}"
+            latest?.role == "summary" -> latest.text.lineSequence().lastOrNull { it.isNotBlank() }?.trim('*', ' ')
+                ?.take(160) ?: "Thinking"
+            else -> "Thinking"
+        }
+    }
     var stoppedTurn by mutableStateOf<Json?>(null)
         private set
     private var turnVersion = 0
@@ -123,14 +138,27 @@ class Chat(val state: SessionState, initial: ThreadRow) {
 
     private fun updateTurn(turn: Json?) {
         turnVersion++
-        active = turn?.takeIf { it.str("status") == "inProgress" }?.str("id").orEmpty()
+        val next = turn?.takeIf { it.str("status") == "inProgress" }?.str("id").orEmpty()
+        if (active != next || next.isEmpty()) { progressItem = ""; progress = "" }
+        active = next
         stoppedTurn = turn?.takeIf { it.str("status") in setOf("interrupted", "failed") }
     }
 
     private suspend fun identifyTurn() {
         val version = turnVersion
+        val source = state.remote
         val latest = latestTurn()
-        if (version == turnVersion) updateTurn(latest)
+        if (version == turnVersion && state.remote === source) updateTurn(latest)
+    }
+
+    private var ownerCheck: Job? = null
+    fun followOwner() {
+        if (joined || !state.online || sending || loading || ownerCheck?.isActive == true) return
+        loadQueue()
+        ownerCheck = state.job {
+            identifyTurn()
+            if (!joined && state.chat === this@Chat) history(older = false, follow = true)
+        }
     }
 
     // A continuation is a new, user-requested turn. It must never consume the current draft.
@@ -443,7 +471,8 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                         } else {
                             val link = android.net.Uri.encode(path.replace('\\', '/'), "/:").replace(")", "%29").replace("(", "%28")
                             val label = asset.name.replace("[", "\\[").replace("]", "\\]")
-                            input.put(textPart("\n[$label]($link)"))
+                            val embed = if (kind in setOf("image", "video", "audio")) "!" else ""
+                            input.put(textPart("\n$embed[$label]($link)"))
                         }
                     }
                     check(canSubmit(mode) && state.remote === connection && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
@@ -497,6 +526,30 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     suspend fun event(method: String, p: Json) {
         val turn = p.str("turnId")
         val item = p.str("itemId")
+        if (turn.isNotEmpty() && active == turn) {
+            val data = p.optJSONObject("item")
+            when (method) {
+                "item/started" -> {
+                    progressItem = data?.str("id").orEmpty()
+                    progress = when (data?.str("type")) {
+                        "commandExecution" -> "Running " + data.str("command").lineSequence().first().take(100)
+                        "fileChange" -> "Editing files"
+                        "imageView" -> "Viewing image"
+                        "webSearch" -> "Searching the web"
+                        "mcpToolCall", "dynamicToolCall" -> "Using " + data.str("tool", "a tool").take(80)
+                        "agentMessage", "plan" -> "Writing"
+                        "collabAgentToolCall" -> "Working with agents"
+                        else -> ""
+                    }
+                }
+                "item/mcpToolCall/progress" -> if (item == progressItem)
+                    progress = p.str("message").trim().take(140)
+                "item/completed" -> if (data?.str("id") == progressItem) {
+                    progressItem = ""
+                    progress = ""
+                }
+            }
+        }
         when (method) {
             "thread/closed" -> { joined = false; active = "" }
             "thread/settings/updated" -> {

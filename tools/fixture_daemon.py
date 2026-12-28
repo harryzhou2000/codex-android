@@ -44,11 +44,15 @@ class Model(BaseHTTPRequestHandler):
         event("response.output_item.added", item=item, output_index=0)
         time.sleep(2)
         text = "Fixture **reply**"
+        base = self.server.home.as_posix().replace(" ", "%20")
         if b"QueueFromPhone" in body:
-            text = "Follow-up received"
+            text = f"Follow-up received\n\n![Video test]({base}/video.mp4)"
         elif b"ExternalOwner" in body:
-            base = self.server.home.as_posix().replace(" ", "%20")
-            text = f"[Cold report]({base}/project-marker.md)\n\n[Cold audio]({base}/{self.server.home.parent.name}.wav)"
+            outside = self.server.home.parent.as_posix().replace(" ", "%20") + "/files"
+            text = (f"[Cold report]({base}/project-marker.md)\n\n"
+                    f"[Other report]({outside}/other.md)\n\n"
+                    f"![Cold photo]({base}/photo.png) ![Second photo]({base}/second.png)\n\n"
+                    f"![Cold audio]({base}/{self.server.home.parent.name}.wav)")
         event("response.output_text.delta", delta=text, item_id=item["id"], output_index=0, content_index=0)
         item["content"].append(dict(type="output_text", text=text))
         event("response.output_item.done", item=item, output_index=0)
@@ -146,6 +150,9 @@ def external_writer(executable, home):
             thread = created["thread"]["id"]
             png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
                    "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            import base64
+            for name in ("photo.png", "second.png"):
+                (home / name).write_bytes(base64.b64decode(png))
             rpc("turn/start", threadId=thread, input=[dict(type="text", text="ExternalOwner"),
                 dict(type="image", url="data:image/png;base64," + png)])
             receive(lambda m: m.get("method") == "turn/completed")

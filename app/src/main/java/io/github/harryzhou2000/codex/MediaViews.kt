@@ -52,11 +52,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.text.HtmlCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import androidx.webkit.WebViewAssetLoader
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -87,11 +82,18 @@ import java.util.concurrent.ConcurrentHashMap
             movementMethod = LinkMovementMethod.getInstance()
             includeFontPadding = false
         }
-    }, modifier = Modifier.fillMaxWidth(), update = {
+    }, update = {
         it.setTextColor(fg)
         it.setLinkTextColor(tint)
         if (it.tag !== spanned) { it.text = spanned; it.tag = spanned }
     })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable fun PhotoStrip(content: @Composable () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        content()
+    }
 }
 
 @Composable fun Markdown(chat: Chat, text: String) {
@@ -103,10 +105,22 @@ import java.util.concurrent.ConcurrentHashMap
     val state = chat.state
     val context = LocalContext.current
     if (blocks.isEmpty() && text.isNotBlank()) Text(text)
-    blocks.forEach { block ->
+    var skip = 0
+    blocks.forEachIndexed { index, block ->
+        if (index < skip) return@forEachIndexed
         when (block) {
             is Block.Rich -> Rich(block.html) { state.link(it, chat.row.cwd, chat.id) }
-            is Block.Media -> Embed(chat, Part(ref = block.ref), block.title)
+            is Block.Media -> if (mediaType(block.ref).startsWith("image/")) {
+                var end = index + 1
+                while ((blocks.getOrNull(end) as? Block.Media)?.let { mediaType(it.ref).startsWith("image/") } == true) end++
+                skip = end
+                PhotoStrip {
+                    for (i in index until end) {
+                        val photo = blocks[i] as Block.Media
+                        Embed(chat, Part(ref = photo.ref, type = "image"), photo.title)
+                    }
+                }
+            } else Embed(chat, Part(ref = block.ref), block.title)
             is Block.Table -> Surface(shape = RoundedCornerShape(12.dp), color = colors.surfaceContainer) {
                 Column(Modifier.horizontalScroll(rememberScrollState())) {
                     block.rows.forEachIndexed { i, cells ->
@@ -153,12 +167,17 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
     var y by remember(file) { mutableFloatStateOf(0f) }
     var failed by remember(file) { mutableStateOf(false) }
     val image by produceState<Bitmap?>(null, file, full) {
-        value = withContext(Dispatchers.IO) { decode(file, if (full) 3072 else 1024) }
+        value = withContext(Dispatchers.IO) { decode(file, if (full) 3072 else 480) }
         failed = value == null
     }
     val bmp = image
-    if (bmp == null) Sub(if (failed) "Unsupported or corrupt image" else "Loading image…")
-    else Image(bmp.asImageBitmap(), alt, if (!full) modifier else modifier.pointerInput(file) {
+    if (bmp == null) Box(if (full) modifier else modifier.size(108.dp).background(colors.surfaceContainer),
+        contentAlignment = Alignment.Center) {
+        if (failed) Sub("Image unavailable") else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+    } else Image(bmp.asImageBitmap(), alt, if (!full) modifier
+        .widthIn(max = 136.dp).heightIn(max = 112.dp)
+        .aspectRatio((bmp.width.toFloat() / bmp.height).coerceIn(.64f, 2.2f))
+        else modifier.pointerInput(file) {
         detectTransformGestures { _, pan, zoom, _ ->
             scale = (scale * zoom).coerceIn(1f, 7f)
             val maxX = size.width * (scale - 1) / 2
@@ -166,7 +185,7 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
             x = (x + pan.x).coerceIn(-maxX, maxX)
             y = (y + pan.y).coerceIn(-maxY, maxY)
         }
-    }.graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y), contentScale = ContentScale.Fit)
+    }.graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y), contentScale = if (full) ContentScale.Fit else ContentScale.Crop)
 }
 
 @Composable fun DownloadFile(state: SessionState, asset: Asset) {
@@ -200,65 +219,7 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
     }
 }
 
-private var activePlayback by mutableStateOf<String?>(null)
-private val positions = mutableMapOf<String, Long>()
-
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-@Composable fun Playback(file: File, asset: Asset, expanded: Boolean = false, start: Boolean = false) {
-    val context = LocalContext.current
-    val token = remember(file) { java.util.UUID.randomUUID().toString() }
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    val audio = asset.mime.startsWith("audio/")
-    var problem by remember(file) { mutableStateOf("") }
-    LaunchedEffect(token, start) {
-        if (start && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
-            activePlayback = token
-    }
-    if (activePlayback != token) {
-        Line(Modifier.clip(shape).background(colors.surfaceContainer).clickable { activePlayback = token }.padding(14.dp)) {
-            Icon(IconSet.PlayArrow, "Play", tint = colors.primary)
-            Text(if (audio) "Play audio" else "Play video", Modifier.padding(start = 6.dp))
-        }
-        return
-    }
-    val player = remember(file) {
-        ExoPlayer.Builder(context).build().apply {
-            setAudioAttributes(androidx.media3.common.AudioAttributes.DEFAULT, true)
-            setHandleAudioBecomingNoisy(true)
-            setMediaItem(MediaItem.Builder().setUri(Uri.fromFile(file)).setMimeType(asset.mime).build())
-            addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) { problem = "Playback unavailable · " + error.errorCodeName }
-            })
-            prepare()
-            seekTo(positions[file.path] ?: 0L)
-            playWhenReady = true
-        }
-    }
-    DisposableEffect(file, lifecycle) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) player.pause()
-        }
-        lifecycle.addObserver(observer)
-        onDispose {
-            lifecycle.removeObserver(observer)
-            positions[file.path] = player.currentPosition
-            player.release()
-            if (activePlayback == token) activePlayback = null
-        }
-    }
-    AndroidView(factory = { PlayerView(it).apply {
-        this.player = player
-        controllerShowTimeoutMs = if (audio) 0 else 4000
-        showController()
-    } }, modifier = Modifier.fillMaxWidth().then(when {
-        audio -> Modifier.height(116.dp)
-        expanded -> Modifier.fillMaxHeight(.72f)
-        else -> Modifier.aspectRatio(16f / 9f)
-    }))
-    if (problem.isNotBlank()) Sub(problem)
-}
-
-private val downloadIcon = ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24f).apply {
+internal val downloadIcon = ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24f).apply {
     path(fill = SolidColor(Color.Black)) {
         moveTo(11f, 3f); horizontalLineTo(13f); verticalLineTo(13f)
         lineTo(17f, 9f); lineTo(18.5f, 10.5f); lineTo(12f, 17f)
@@ -268,7 +229,7 @@ private val downloadIcon = ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24
     }
 }.build()
 
-private val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).apply {
+internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).apply {
     path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
         moveTo(4f, 10f); verticalLineTo(4f); horizontalLineTo(10f)
         moveTo(14f, 4f); horizontalLineTo(20f); verticalLineTo(10f)
@@ -284,12 +245,13 @@ private val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).a
     val path = remember(ref, base) { runCatching { state.resolve(ref, base) }.getOrNull() }
     var asset by remember(path, ref, part.asset) { mutableStateOf(part.asset) }
     var play by remember(path, ref) { mutableStateOf(false) }
-    val kind = if (part.type in setOf("image", "audio", "video")) part.type
-        else mediaType(path ?: ref).substringBefore('/')
-    val inline = kind in setOf("image", "audio", "video")
+    val kind = asset?.mime?.substringBefore('/') ?: when (part.type) {
+        "image", "audio", "video" -> part.type
+        else -> mediaType(path ?: ref).substringBefore('/')
+    }
     var error by remember(ref) { mutableStateOf("") }
-    val opened = state.app.viewer?.takeIf { it.origin == path }?.asset
-    val allowed = path != null && (path.startsWith("image-ref:") || state.remote?.readRoot(path) != null)
+    val opened = state.app.viewer?.takeIf { it.origin.isNotBlank() && it.origin == path }?.asset
+    val allowed = path != null && (path.startsWith("image-ref:") || state.readable(path))
     var busy by remember(ref) { mutableStateOf(false) }
     LaunchedEffect(path, allowed, opened, part.asset, state.online) {
         if (opened != null) { asset = opened; return@LaunchedEffect }
@@ -314,60 +276,50 @@ private val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).a
     }
     val current = asset
     val file = current?.let(state.vault::resolve)
-    if (current == null || file == null) {
-        fun load(action: String) {
-            when {
-                ref.startsWith("data:") -> state.app.notice = "Unsupported embedded file"
-                !state.online && path != null -> state.app.notice = "This file is not cached."
-                else -> state.link(ref, base, chat.id) { loaded ->
-                    asset = loaded
-                    when (action) {
-                        "inline" -> play = kind == "audio" || kind == "video"
-                        "download" -> state.download = loaded
-                        else -> { activePlayback = null; state.show(loaded, path.orEmpty()) }
-                    }
-                }
-            }
-        }
-        val playable = kind == "audio" || kind == "video"
-        Surface(shape = shape, color = colors.surfaceContainer) {
-            Line {
-                Row(Modifier.weight(1f).clickable { load(if (inline) "inline" else "open") }.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (playable) Icon(IconSet.PlayArrow, null, Modifier.padding(end = 8.dp), tint = colors.primary)
-                    Column {
-                        Text(caption.ifBlank { if (ref.startsWith("image-ref:") || ref.startsWith("data:")) "Embedded media" else ref.cleanName() }, maxLines = 2)
-                        Sub(error.ifBlank { when {
-                            busy -> "Loading…"
-                            !state.online -> "Unavailable offline"
-                            playable -> "Play $kind"
-                            inline -> "Show image"
-                            else -> "Open file"
-                        } })
-                    }
-                }
-                if (state.online && path != null && inline) {
-                    Glyph(downloadIcon, "Download file") { load("download") }
-                    Glyph(expandIcon, "Expand file") { load("open") }
-                }
-            }
-        }
-        return
+    val cached = current?.takeIf { file != null }
+    if (cached != null) DisposableEffect(cached) {
+        state.vault.hold(cached)
+        onDispose { state.vault.release(cached) }
     }
-    DisposableEffect(current) { state.vault.hold(current); onDispose { state.vault.release(current) } }
-    fun expand() { activePlayback = null; state.show(current, path.orEmpty()) }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        when (current.mime.substringBefore('/')) {
-            "image" -> Picture(file, caption.ifBlank { current.name }, false, Modifier.fillMaxWidth()
-                .heightIn(min = 54.dp, max = 290.dp).clip(shape).clickable { expand() })
-            "audio", "video" -> Playback(file, current, start = play)
+    fun load(ready: (Asset) -> Unit) {
+        when {
+            cached != null -> ready(cached)
+            ref.startsWith("data:") -> state.app.notice = "Unsupported embedded file"
+            !state.online && path != null -> state.app.notice = "This file is not cached."
+            else -> state.link(ref, base, chat.id) { loaded -> asset = loaded; ready(loaded) }
         }
-        Line(Modifier.clip(RoundedCornerShape(12.dp)).clickable { expand() }.padding(vertical = 8.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(caption.ifBlank { current.name }, fontSize = 14.sp, color = colors.primary, maxLines = 2)
-                Sub(current.size.pretty() + " · " + current.mime)
+    }
+    fun expand(autoPlay: Boolean = false) = load {
+        activePlayback = null
+        state.show(it, path.orEmpty(), play = autoPlay)
+    }
+    val label = caption.ifBlank { cached?.name ?: ref.cleanName() }
+    when (kind) {
+        "audio", "video" -> MediaCard(state, cached, path, label, kind == "video", play,
+            load = { load { play = true } }, download = { load { state.download = it } }, expand = ::expand)
+        "image" -> if (file != null) {
+            Picture(file, label, false, Modifier.clip(RoundedCornerShape(12.dp)).clickable { expand() })
+        } else {
+            Box(Modifier.size(100.dp).clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainer)
+                .clickable(enabled = !busy) { load { } }, contentAlignment = Alignment.Center) {
+                if (busy || error.isEmpty() && state.online && allowed)
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Sub(when {
+                    !state.online -> "Offline"
+                    error.isNotBlank() -> "Retry image"
+                    path == null -> "Open image"
+                    else -> "Allow folder"
+                }, Modifier.padding(8.dp))
             }
-            Glyph(downloadIcon, "Download file") { state.download = current }
+        }
+        else -> Line(Modifier.clip(shape).background(colors.surfaceContainer).clickable { expand() }
+            .padding(start = 12.dp, end = 4.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(label, fontSize = 14.sp, color = colors.primary, maxLines = 2)
+                if (cached != null) Sub(cached.size.pretty() + " · " + cached.mime)
+                else if (error.isNotBlank()) Sub(error)
+            }
+            Glyph(downloadIcon, "Download file") { load { state.download = it } }
             Glyph(expandIcon, "Expand file") { expand() }
         }
     }
@@ -400,7 +352,9 @@ private val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).a
                     if (file == null) Text("File no longer cached")
                     else when {
                         asset.mime.startsWith("image/") -> Picture(file, asset.name, true, Modifier.fillMaxSize())
-                        asset.mime.startsWith("audio/") || asset.mime.startsWith("video/") -> Playback(file, asset, true)
+                        asset.mime.startsWith("audio/") || asset.mime.startsWith("video/") ->
+                            MediaCard(state, asset, opened.origin, asset.name, asset.mime.startsWith("video/"),
+                                start = opened.play, expanded = true)
                         asset.size > 4_194_304 -> Text("File too large for text preview")
                         else -> {
                             val text by produceState("", file) { value = withContext(Dispatchers.IO) { file.readText() } }

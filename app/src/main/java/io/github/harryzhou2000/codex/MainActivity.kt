@@ -178,7 +178,7 @@ fun Context.openUrl(link: String) {
                     app.viewer?.let { Viewer(session, it) }
                     session.folderRequest?.let { request ->
                         Confirm("Read host folder?",
-                            "${session.host.display}\n${RemotePath.native(request.path)}\n\nAllow chats and documents to load files in this folder and its subfolders over SFTP until SSH disconnects. Opened files may stay cached.",
+                            "${session.host.display}\n${RemotePath.native(request.path)}\n\nRemember this folder and its subfolders for this host and account. Revoke access in Host options. Cached files remain available.",
                             "Allow folder", session::dismissFolder, request.accept)
                     }
                 }
@@ -338,7 +338,7 @@ fun Context.openUrl(link: String) {
         }
         Field(read, "Readable directory on host (optional)") { read = it }
         Field(upload, "Private upload directory (optional)") { upload = it }
-        Sub("Use existing absolute paths. Only allow directories you trust. Both features use SFTP.")
+        Sub("Leave the readable directory blank for project and session files. Set an absolute path to limit automatic reads. Both features use SFTP.")
         Field(command, "Codex executable on host") { command = it }
         if (original.fingerprint.isNotBlank()) {
             Sub(original.fingerprint)

@@ -20,11 +20,6 @@ object Reader {
     private val extensions = listOf(TablesExtension.create(), AutolinkExtension.create())
     private val parser = Parser.builder().extensions(extensions).build()
     private val renderer = HtmlRenderer.builder().extensions(extensions).escapeHtml(true).build()
-    private val media = setOf("text/html", "text/markdown")
-    private fun isMedia(ref: String) = mediaType(ref).let {
-        it in media || it.startsWith("image/") || it.startsWith("video/") || it.startsWith("audio/")
-    }
-
     // Build one list of display blocks and keep image loading out of the Markdown parser.
     fun blocks(text: String): List<Block> = buildList {
         var node = parser.parse(text).firstChild
@@ -38,17 +33,13 @@ object Reader {
                 }
                 else -> {
                     val dom = Jsoup.parseBodyFragment(renderer.render(current))
-                    val elements = dom.select("img, a[href]").filter {
-                        it.tagName() == "img" || (isMedia(it.attr("href")) && it.selectFirst("img") == null)
-                    }
+                    // Ordinary links stay inline, even when their target is a media file.
+                    val elements = dom.select("img[src]")
                     val markers = mutableListOf<Block.Media>()
                     // An unpredictable separator keeps user text from becoming a reference.
                     val token = java.util.UUID.randomUUID().toString()
                     for (el in elements) {
-                        val image = el.tagName() == "img"
-                        val path = el.attr(if (image) "src" else "href")
-                        val title = if (image) el.attr("alt") else el.text()
-                        markers += Block.Media(path, title)
+                        markers += Block.Media(el.attr("src"), el.attr("alt"))
                         el.replaceWith(org.jsoup.nodes.TextNode(token))
                     }
                     dom.body().html().split(token).forEachIndexed { i, fragment ->
@@ -65,7 +56,14 @@ object Reader {
     data class Page(val html: String, val refs: Map<String, String>)
     fun page(source: String, markdown: Boolean): Page {
         require(source.length <= 4_194_304) { "Document is too large for preview" }
-        val raw = if (markdown) renderer.render(parser.parse(source)) else source
+        val raw = if (markdown) {
+            val rendered = Jsoup.parseBodyFragment(renderer.render(parser.parse(source)))
+            rendered.select("img[src]").forEach { image ->
+                val kind = mediaType(image.attr("src")).substringBefore('/')
+                if (kind == "video" || kind == "audio") image.tagName(kind).attr("controls", "controls")
+            }
+            rendered.body().html()
+        } else source
         val allow = Safelist.relaxed().addTags("section", "article", "main", "details", "summary",
             "figure", "figcaption", "header", "footer", "video", "audio", "source")
             .addAttributes(":all", "id", "class", "style")

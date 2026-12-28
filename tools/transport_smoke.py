@@ -1,6 +1,7 @@
 """Verify Android SSH against a disposable, loopback-only endpoint with a real Codex proxy."""
 import argparse
 import hashlib
+import shutil
 from contextlib import nullcontext
 import logging
 import asyncio
@@ -79,14 +80,27 @@ def preview(tunnel, pin, clip):
         find("Close", True)
         find("Owned fixture", True)
         find("Embedded image")
+        find("Cold photo")
+        find("Second photo")
         find("Cold report", True)
+        find("Source")
+        find("Close viewer", True)
+        find("Other report", True)
         find("Read host folder?")
         find("Cancel", True)
-        find("Cold report", True)
+        find("Other report", True)
         find("Allow folder", True)
         find("Source")
         find("Close viewer", True)
-        find("Cold audio", True)
+        adb("shell", "am", "force-stop", app)
+        adb("shell", "am", "start", "-W", "-n", f"{app}/.MainActivity")
+        find("Connect", True)
+        find("Owned fixture", True)
+        find("Other report", True)
+        find("Reload file", True)
+        find("Source")
+        find("Close viewer", True)
+        find("Play audio", True)
         find("Download file")
         find("Expand file", True, last=True)
         find(clip.name)
@@ -105,7 +119,12 @@ def preview(tunnel, pin, clip):
         find("editor", True)
         adb("shell", "input", "text", "QueueFromPhone")
         find("Queue", True)
-        find("Follow-up received", tries=10)
+        # The echoed video is produced only for the queued message. On small
+        # displays the keyboard can obscure the preceding text line.
+        find("Video test", tries=10)
+        find("Video thumbnail")
+        find("Play video", True)
+        find("Pause video")
         find("Retry join")
         find("Back", True)
         find("+  New", True)
@@ -214,6 +233,8 @@ async def main():
                     if args.preview:
                         (Path(root) / "isolated" / "project-marker.md").write_text("# Project files")
                         home = Path(root) / "isolated"
+                        (home.parent / "files" / "other.md").write_text("# Other folder")
+                        shutil.copyfile(tools / "video.mp4", home / "video.mp4")
                         clip = home / (home.parent.name + ".wav")
                         with wave.open(str(clip), "wb") as audio:
                             audio.setparams((1, 2, 16000, 0, "NONE", ""))

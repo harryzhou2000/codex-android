@@ -1,6 +1,5 @@
 package io.github.harryzhou2000.codex
 
-import androidx.compose.runtime.mutableStateOf
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
@@ -114,19 +113,14 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         } finally { channel.disconnect() }
     }
 
-    // Extra folders are deliberately scoped to this SSH connection, never to the saved host.
-    private val extraRoots = mutableStateOf(emptySet<String>())
     private val configuredRoot = runCatching { RemotePath.absolute(host.root) }.getOrNull()?.takeUnless { it == "/" }
-    fun readRoot(path: String): String? = configuredRoot?.takeIf { RemotePath.within(it, path) }
-        ?: extraRoots.value.firstOrNull { RemotePath.within(it, path) }
+    fun readRoot(path: String, folders: Collection<String> = emptyList()): String? =
+        configuredRoot?.takeIf { RemotePath.within(it, path) }
+            ?: folders.firstOrNull { RemotePath.within(it, path) }
 
-    fun allowFolder(path: String) {
-        extraRoots.value += requireNotNull(RemotePath.grantable(path))
-    }
-
-    fun list(path: String): List<Entry> = sftp {
+    fun list(path: String, folders: Collection<String> = emptyList()): List<Entry> = sftp {
         val folder = RemotePath.absolute(path)
-        val root = requireNotNull(readRoot(folder)) { "Outside the approved media directory" }
+        val root = requireNotNull(readRoot(folder, folders)) { "Outside the approved media directory" }
         val actual = realpath(folder)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val files = mutableListOf<Entry>()
@@ -139,9 +133,22 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         files.sortedWith(compareByDescending<Entry> { it.folder }.thenBy { it.path.lowercase() })
     }
 
-    fun fetch(path: String, vault: Vault, maxSize: Long = 512L shl 20, progress: (Long) -> Unit = {}): Asset = sftp {
+    fun preview(path: String, video: Boolean, folders: Collection<String>, checkActive: () -> Unit): MediaPreview = sftp {
         val selected = RemotePath.absolute(path)
-        val root = requireNotNull(readRoot(selected)) { "Outside the approved media directory" }
+        val root = requireNotNull(readRoot(selected, folders))
+        val actual = realpath(selected)
+        require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
+        val attrs = lstat(actual)
+        require(attrs.isReg)
+        PreviewSource(this, actual, attrs.size, checkActive).use { source ->
+            MediaPreview.extract(video) { setDataSource(source) }
+        }
+    }
+
+    fun fetch(path: String, vault: Vault, maxSize: Long = 512L shl 20,
+              folders: Collection<String> = emptyList(), progress: (Long) -> Unit = {}): Asset = sftp {
+        val selected = RemotePath.absolute(path)
+        val root = requireNotNull(readRoot(selected, folders)) { "Outside the approved media directory" }
         val actual = realpath(selected)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val attrs = lstat(actual)

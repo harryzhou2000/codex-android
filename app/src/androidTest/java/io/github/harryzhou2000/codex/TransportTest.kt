@@ -4,6 +4,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -61,10 +63,10 @@ class TransportTest {
                     assertEquals(doc.digest, ssh.fetch(path, vault).digest)
                     assertNull(ssh.readRoot("/other/secret.png"))
                     assertNull(ssh.readRoot("${folder}2/sibling.png"))
-                    ssh.allowFolder("/other/images")
-                    assertEquals("/other/images", ssh.readRoot("/other/images/a.png"))
-                    assertNull(ssh.readRoot("/other/secret.png"))
-                    assertNull(ssh.readRoot("/other/images2/a.png"))
+                    val extra = setOf("/other/images")
+                    assertEquals("/other/images", ssh.readRoot("/other/images/a.png", extra))
+                    assertNull(ssh.readRoot("/other/secret.png", extra))
+                    assertNull(ssh.readRoot("/other/images2/a.png", extra))
                     assertTrue(ssh.list(folder).any { RemotePath.native(it.path) == path })
                     val target = LocalUrl.parse("http://127.0.0.1:${args.getString("echoPort")}/path")
                     val port = ssh.forward(target)
@@ -174,11 +176,15 @@ class TransportTest {
                 chat.submit("Send")
             }
             waitFor { chat.active.isNotBlank() && !chat.sending }
-            scenario.onActivity {
+            // Drive the active turn directly on the UI thread. ActivityScenario
+            // can wait for a quiet frame until after a fast turn has finished.
+            withContext(Dispatchers.Main) {
+                assertFalse(chat.activity.isNullOrBlank())
                 chat.draft = "From Android"
                 chat.submit("Steer")
             }
             waitFor { !chat.sending && chat.active.isBlank() && session.entries.isNotEmpty() }
+            assertNull(chat.activity)
             assertTrue(chat.messages.any { it.text.contains("Android **message**") })
             assertTrue(chat.messages.any { it.text.contains("Fixture **reply**") })
             assertTrue(chat.messages.none { it.delivery == "Delivery unknown" })
@@ -189,7 +195,7 @@ class TransportTest {
                     chat.submit("Send")
                 }
                 waitFor { chat.active.isNotBlank() && !chat.sending }
-                scenario.onActivity { chat.interrupt(chat.active) }
+                withContext(Dispatchers.Main) { chat.interrupt(chat.active) }
                 waitFor { chat.stoppedTurn?.str("status") == "interrupted" }
                 scenario.onActivity { chat.draft = "Unsent draft" }
                 ssh.wire.close()
@@ -243,6 +249,10 @@ class TransportTest {
                 for (file in sent.filterNot { it.mime.startsWith("image/") }) {
                     assertTrue(file.name, content.any { it.str("text").contains(file.name) })
                 }
+                val embeds = content.flatMap { Reader.blocks(it.str("text")).filterIsInstance<Block.Media>() }
+                for (video in sent.filter { it.mime.startsWith("video/") })
+                    assertTrue(embeds.any { it.ref.endsWith(video.name) })
+                assertFalse(embeds.any { it.ref.endsWith(".md") || it.ref.endsWith(".html") })
                 val photos = content.count { it.has("imageRef") || it.str("type") in setOf("image", "localImage") }
                 val shape = "${chat.model} ${chat.capabilities} " + content.map { it.str("type") + "/" + it.keys().asSequence().toList() }
                 assertTrue(shape, "image" in chat.capabilities)

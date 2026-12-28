@@ -39,7 +39,13 @@ class ContractTest {
         val reply = parser.parse(obj("id" to "two", "type" to "agentMessage", "text" to body), "turn")!!
         val blocks = Reader.blocks(user.text)
         assertEquals(blocks, Reader.blocks(reply.text))
-        assertEquals(listOf("chart.png","mix.wav","vid.mp4"), blocks.filterIsInstance<Block.Media>().map { it.ref })
+        assertEquals(listOf("chart.png"), blocks.filterIsInstance<Block.Media>().map { it.ref })
+        val links = blocks.filterIsInstance<Block.Rich>().joinToString { it.html }
+        assertTrue(links.contains("mix.wav") && links.contains("vid.mp4"))
+        val media = "![Track](mix.wav) ![Watch](vid.mp4) [Photo](chart.png)"
+        assertEquals(listOf("mix.wav", "vid.mp4"), Reader.blocks(media).filterIsInstance<Block.Media>().map { it.ref })
+        val page = Reader.page(media, true)
+        assertTrue(page.html.contains("<audio") && page.html.contains("<video") && page.html.contains("<a href="))
         assertEquals("2", blocks.filterIsInstance<Block.Table>().single().rows.last().last())
         assertTrue(blocks.filterIsInstance<Block.Code>().single().source.contains("code.png"))
     }
@@ -80,7 +86,7 @@ class ContractTest {
         }
     }
 
-    @Test fun temporaryGrantsRequireAnAbsoluteSubdirectory() {
+    @Test fun folderAccessRequiresAnAbsoluteSubdirectory() {
         for (unsafe in listOf("", "/", "D:/", "/D:/", "D:", "/x/../y", "//server/share", "relative", "/work/*")) {
             assertNull(unsafe, RemotePath.grantable(unsafe))
         }
@@ -88,6 +94,22 @@ class ContractTest {
         assertEquals("/D:/", RemotePath.absolute(RemotePath.absolute("D:/")))
         assertEquals("/work", RemotePath.grantable("/work/"))
         assertFalse(RemotePath.within("/D:/media", "/D:/media2/file.jpg"))
+    }
+
+    @Test fun projectDefaultsAndExtraFoldersStayScoped() {
+        val host = Host("a", "example", 22, "me", "key", upload = "/upload")
+        val row = ThreadRow.from(obj("id" to "thread", "cwd" to "/work/app/src"))
+        val projects = Projects(listOf(Project("one", "Mobile", listOf("/work/app"))))
+        assertEquals(setOf("/work/app", "/work/app/src", "/upload", "/home/me/.codex/generated_images"),
+            projects.defaultFolders(row, host, "/home/me/.codex"))
+        val restricted = host.copy(root = "/only")
+        assertTrue(projects.defaultFolders(row, restricted, null).isEmpty())
+        Vault(temp.root).saveFolders(host, setOf("/media", "/", "/work/../secret"))
+        val reopened = Vault(temp.root)
+        assertEquals(setOf("/media"), reopened.folders(host))
+        assertTrue(reopened.folders(restricted).isEmpty())
+        reopened.saveFolders(host, emptySet())
+        assertTrue(Vault(temp.root).folders(host).isEmpty())
     }
 
     @Test fun projectFilesChooseApprovedRoot() {

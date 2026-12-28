@@ -133,6 +133,17 @@ class Projects(val all: List<Project> = emptyList()) {
         }
     }
 
+    // Only the open project and working directory are implicit. A configured
+    // readable directory overrides these defaults, even when it is invalid.
+    fun defaultFolders(row: ThreadRow?, host: Host, home: String?): Set<String> = buildSet {
+        if (host.root.isNotBlank()) return@buildSet
+        RemotePath.grantable(host.upload)?.let(::add)
+        if (row == null) return@buildSet
+        fileRoot(row)?.let(::add)
+        RemotePath.grantable(row.cwd)?.let(::add)
+        home?.let { RemotePath.grantable(it) }?.let { add("$it/generated_images") }
+    }
+
     fun key(row: ThreadRow): String {
         val assigned = row.project.ifBlank { lookup(row)?.id.orEmpty() }
         return if (assigned.isNotBlank()) "id/$assigned" else "cwd/${normalized(row.cwd)}"
@@ -185,6 +196,9 @@ data class Part(val text: String = "", val ref: String = "", val type: String = 
         fun from(o: Json) = Part(o.str("text"), o.str("ref"), o.str("type"), o.optJSONObject("asset")?.let(Asset::from))
     }
 }
+val Part.isPhoto get() = type == "image" || asset?.mime?.startsWith("image/") == true ||
+    (ref.isNotBlank() && mediaType(ref).startsWith("image/"))
+
 data class Message(
     val id: String, val role: String, val parts: List<Part>, val turn: String = "",
     val client: String = "", val delivery: String = "", val links: List<String> = emptyList(),
