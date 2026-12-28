@@ -1,56 +1,42 @@
 package io.github.harryzhou2000.codex
 
-import org.commonmark.ext.gfm.tables.TablesExtension
+import java.util.Base64
 import org.commonmark.ext.autolink.AutolinkExtension
-import org.commonmark.node.*
+import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.parser.Parser
 import org.commonmark.renderer.html.HtmlRenderer
 import org.jsoup.Jsoup
 import org.jsoup.safety.Safelist
-import java.util.Base64
-
-sealed interface Block {
-    data class Rich(val html: String) : Block
-    data class Code(val lang: String, val source: String) : Block
-    data class Media(val ref: String, val title: String) : Block
-    data class Table(val rows: List<List<String>>) : Block
-}
 
 object Reader {
-    private val extensions = listOf(TablesExtension.create(), AutolinkExtension.create())
+    private val extensions = listOf(TablesExtension.create(), AutolinkExtension.create(),
+        StrikethroughExtension.create(), TaskListItemsExtension.create())
     private val parser = Parser.builder().extensions(extensions).build()
     private val renderer = HtmlRenderer.builder().extensions(extensions).escapeHtml(true).build()
-    // Build one list of display blocks and keep image loading out of the Markdown parser.
-    fun blocks(text: String): List<Block> = buildList {
-        var node = parser.parse(text).firstChild
-        while (node != null) {
-            when (val current = node) {
-                is FencedCodeBlock -> add(Block.Code(current.info.orEmpty(), current.literal.trimEnd()))
-                is IndentedCodeBlock -> add(Block.Code("", current.literal.trimEnd()))
-                is org.commonmark.ext.gfm.tables.TableBlock -> {
-                    val dom = Jsoup.parseBodyFragment(renderer.render(current))
-                    add(Block.Table(dom.select("tr").map { row -> row.children().map { it.text() } }))
-                }
-                else -> {
-                    val dom = Jsoup.parseBodyFragment(renderer.render(current))
-                    // Ordinary links stay inline, even when their target is a media file.
-                    val elements = dom.select("img[src]")
-                    val markers = mutableListOf<Block.Media>()
-                    // An unpredictable separator keeps user text from becoming a reference.
-                    val token = java.util.UUID.randomUUID().toString()
-                    for (el in elements) {
-                        markers += Block.Media(el.attr("src"), el.attr("alt"))
-                        el.replaceWith(org.jsoup.nodes.TextNode(token))
-                    }
-                    dom.body().html().split(token).forEachIndexed { i, fragment ->
-                        if (Jsoup.parseBodyFragment(fragment).text().isNotBlank()) add(Block.Rich(fragment))
-                        markers.getOrNull(i)?.let { add(it) }
-                    }
-                }
-            }
-            node = node.next
-        }
-    }
+
+    fun blocks(text: String): List<Block> = displayBlocks(parser.parse(text))
+
+    private val markdownCss = """
+        :root{color-scheme:light dark;--ink:#202124;--paper:#fff;--quiet:#596169;--rule:#dfE2e6;--soft:#f4f5f7;--link:#2264ab}
+        @media(prefers-color-scheme:dark){:root{--ink:#efefef;--paper:#090909;--quiet:#c0c2c6;--rule:#343538;--soft:#1c1d20;--link:#92beff}}
+        body{font:16px/1.63 system-ui,sans-serif;color:var(--ink);background:var(--paper);
+          margin:auto;max-width:44rem;padding:18px 19px 48px;overflow-wrap:anywhere}
+        body>:first-child{margin-top:0}
+        h1,h2,h3,h4,h5,h6{line-height:1.32;margin:1.2em 0 .45em;letter-spacing:-.018em;font-weight:600}
+        h1{font-size:1.55rem}h2{font-size:1.34rem}h3{font-size:1.15rem}h4,h5,h6{font-size:1rem}
+        p,ul,ol,pre,blockquote,table{margin:0 0 .85rem}li{margin:.25rem 0}
+        ul,ol{padding-inline-start:1.55em}li>ul,li>ol,li>p,blockquote>:last-child{margin-bottom:0}
+        a{color:var(--link);text-underline-offset:.18em}hr{border:0;border-top:1px solid var(--rule);margin:1.4rem 0}
+        blockquote{color:var(--quiet);padding-inline-start:.9rem;border-inline-start:3px solid var(--link)}
+        pre,code{font: .9em/1.55 monospace;letter-spacing:normal;background:var(--soft);border-radius:.35rem;padding:.1em .3em}
+        pre{display:block;overflow:auto;padding:.85rem;border-radius:.8rem}pre code{font-size:1em;padding:0}
+        table{display:block;overflow:auto;border-spacing:0;border:1px solid var(--rule);border-radius:.75rem}
+        th,td{padding:.5em .8em;font-size:.9em;vertical-align:top;min-width:4em;max-width:19em}
+        th{background:var(--soft);font-weight:600}td{border-top:1px solid var(--rule)}
+        img,video,audio{max-width:100%;border-radius:.75rem;height:auto}audio{height:48px}
+    """.trimIndent()
 
     const val ORIGIN = "https://appassets.androidplatform.net"
     data class Page(val html: String, val refs: Map<String, String>)
@@ -58,13 +44,17 @@ object Reader {
         require(source.length <= 4_194_304) { "Document is too large for preview" }
         val raw = if (markdown) {
             val rendered = Jsoup.parseBodyFragment(renderer.render(parser.parse(source)))
+            // Render task state as text before sanitization. No interactive form controls survive.
+            rendered.select("input[type=checkbox]").forEach {
+                it.replaceWith(org.jsoup.nodes.TextNode(if (it.hasAttr("checked")) "☑ " else "☐ "))
+            }
             rendered.select("img[src]").forEach { image ->
                 val kind = mediaType(image.attr("src")).substringBefore('/')
                 if (kind == "video" || kind == "audio") image.tagName(kind).attr("controls", "controls")
             }
             rendered.body().html()
         } else source
-        val allow = Safelist.relaxed().addTags("section", "article", "main", "details", "summary",
+        val allow = Safelist.relaxed().addTags("del", "hr", "section", "article", "main", "details", "summary",
             "figure", "figcaption", "header", "footer", "video", "audio", "source")
             .addAttributes(":all", "id", "class", "style")
             .addAttributes("video", "src", "controls", "poster")
@@ -106,7 +96,7 @@ object Reader {
         }
         doc.select("audio,video").attr("controls", "controls").attr("preload", "metadata")
         val policy = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-        val css = "body{font:16px/1.6 sans-serif;margin:18px;overflow-wrap:anywhere}img,video,audio{max-width:100%}" +
+        val css = if (markdown) markdownCss else "body{font:16px/1.6 sans-serif;margin:18px;overflow-wrap:anywhere}img,video,audio{max-width:100%}" +
             "pre,table{display:block;overflow:auto}pre,code{background:#8882;border-radius:6px;padding:3px}td,th{padding:5px;border:1px solid #8886}"
         val head = """<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="$policy"><meta name="color-scheme" content="light dark"><style>$css</style>"""
         return Page("<!DOCTYPE html><html><head>$head$sheets<style>$styles</style></head>${doc.body().outerHtml()}</html>", refs)

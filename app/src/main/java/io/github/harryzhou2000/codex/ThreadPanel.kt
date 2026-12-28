@@ -1,26 +1,44 @@
 package io.github.harryzhou2000.codex
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 
 @Composable fun ThreadPanel(chat: Chat, panel: String, close: () -> Unit) {
     val state = chat.state
     val context = LocalContext.current
+    if (panel == "Related chats") {
+        RelatedChats(chat, close)
+        return
+    }
     Panel(panel, close) {
-        if (panel !in listOf("Details", "Related chats")) Sub("${state.host.display} · ${chat.row.title.take(65)}")
+        if (panel != "Details") Sub("${state.host.display} · ${chat.row.title.take(65)}")
         when (panel) {
             "Details" -> {
                 Sub("Thread ID")
@@ -78,29 +96,72 @@ import kotlinx.coroutines.withContext
                 Text("Stop the running turn? Queued messages may still be pending.")
                 Button({ chat.interrupt(target); close() }, enabled = target == chat.active) { Text("Stop turn") }
             }
-            "Related chats" -> {
-                LaunchedEffect(Unit) { chat.related() }
-                listOf("Parent" to chat.row.parent, "Owner" to chat.row.attached, "Forked from" to chat.row.forked).forEach { (label, id) ->
-                    if (id.isNotBlank()) TextButton({ state.enterId(id); close() }) { Text("$label · ${id.takeLast(12)}") }
-                }
-                listOf("Subagents" to chat.relations.filter { it.parent == chat.id },
-                    "Side chats" to chat.relations.filter { it.attached == chat.id && it.side },
-                    "Attached threads" to chat.relations.filter { it.attached == chat.id && !it.side }).forEach { (name, rows) ->
-                    if (rows.isNotEmpty()) {
-                        Sub(name)
-                        rows.forEach { row ->
-                            Line(Modifier.clickable { state.enter(row, true); close() }.padding(vertical = 7.dp)) {
-                                Text(row.title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Icon(IconSet.KeyboardArrowRight, null)
-                            }
-                        }
-                    }
-                }
-                Sub(chat.relationNote)
-            }
             "Model & permissions" -> SettingsPanel(chat, close)
             "Goal" -> GoalPanel(chat, close)
             "Queue" -> QueuePanel(chat)
+        }
+    }
+}
+
+@Composable internal fun RelatedChats(chat: Chat, close: () -> Unit) {
+    val state = chat.state
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var loading by remember(chat) { mutableStateOf(chat.relations.isEmpty()) }
+    LaunchedEffect(chat, lifecycle, state.online) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            do {
+                chat.related()
+                loading = false
+                if (!state.online || !state.experimental) break
+                delay(12_000)
+            } while (true)
+        }
+    }
+    val groups = remember(chat.relations) { chat.relations.relatedGroups(chat.id) }
+    val kinds = RelatedKind.entries.filter { it != RelatedKind.Other || it in groups }
+    var choice by rememberSaveable(chat.id) { mutableStateOf<RelatedKind?>(null) }
+    val selected = choice?.takeIf { it in kinds } ?: kinds.firstOrNull { it in groups } ?: kinds.first()
+    val maxHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() * .76f }
+    Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(14.dp).widthIn(max = 540.dp).fillMaxWidth()
+            .heightIn(max = maxHeight),
+            shape = RoundedCornerShape(24.dp), color = colors.surfaceContainerLow,
+            contentColor = colors.onSurface, border = BorderStroke(1.dp, colors.outlineVariant)) {
+            Column {
+                Line(Modifier.padding(start = 20.dp, end = 8.dp, top = 8.dp)) {
+                    Title("Related chats", Modifier.weight(1f))
+                    Glyph(IconSet.Close, "Close", onClick = close)
+                }
+                val links = listOf("Parent" to chat.row.parent, "Owner" to chat.row.attached, "Forked from" to chat.row.forked)
+                    .filter { it.second.isNotBlank() }.distinctBy { it.second }
+                if (links.isNotEmpty()) Strip {
+                    Spacer(Modifier.width(9.dp))
+                    links.forEach { (label, id) ->
+                        Action("$label · ${id.takeLast(8)}") { state.enterId(id); close() }
+                    }
+                }
+                Strip {
+                    Spacer(Modifier.width(9.dp))
+                    kinds.forEach { kind ->
+                        val count = groups[kind]?.size ?: 0
+                        Action(kind.label + if (loading) "" else "  $count", kind == selected) { choice = kind }
+                    }
+                }
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
+                Crossfade(selected, Modifier.weight(1f, fill = false).animateContentSize(tween(180)),
+                    animationSpec = tween(150), label = "Related group") { kind ->
+                    val rows = groups[kind].orEmpty()
+                    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                        if (!loading && rows.isEmpty()) item {
+                            Sub("No ${kind.label.lowercase()} here", Modifier.padding(20.dp))
+                        }
+                        items(rows, key = { it.id }) { row ->
+                            SessionLine(state, row, related = true) { state.enter(row, true); close() }
+                        }
+                    }
+                }
+                if (chat.relationNote.isNotBlank()) Sub(chat.relationNote, Modifier.padding(16.dp))
+            }
         }
     }
 }

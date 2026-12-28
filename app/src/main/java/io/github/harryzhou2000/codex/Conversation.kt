@@ -1,40 +1,43 @@
 package io.github.harryzhou2000.codex
 
-import androidx.activity.compose.BackHandler
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
-
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.unit.DpOffset
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable fun Conversation(chat: Chat, back: () -> Unit, browse: () -> Unit, options: () -> Unit) {
     val state = chat.state
@@ -134,7 +137,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom)) {
+                verticalArrangement = Arrangement.spacedBy(13.dp, Alignment.Top)) {
                 items(timeline, key = { it.key }) { row ->
                     if (row.group == null) MessageRow(chat, row.message)
                     else ActionSummary(chat, row.group)
@@ -144,9 +147,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 }
             }
             val away by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 200 } }
-            if (away) Surface({ scope.launch { list.scrollToItem(0) } }, Modifier.align(Alignment.BottomCenter).padding(6.dp),
-                shape = CircleShape, shadowElevation = 3.dp) {
-                Icon(IconSet.KeyboardArrowDown, "Latest", Modifier.padding(10.dp))
+            androidx.compose.animation.AnimatedVisibility(away, Modifier.align(Alignment.BottomCenter).padding(6.dp),
+                enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { it / 3 },
+                exit = fadeOut(tween(100)) + slideOutVertically(tween(130)) { it / 3 }) {
+                Surface({ scope.launch { list.animateScrollToItem(0) } }, shape = CircleShape,
+                    color = colors.surfaceContainerLow, contentColor = colors.onSurface,
+                    border = BorderStroke(1.dp, colors.outlineVariant), shadowElevation = 2.dp) {
+                    Icon(IconSet.KeyboardArrowDown, "Latest", Modifier.padding(10.dp))
+                }
             }
         }
         chat.activity?.let { label ->
@@ -171,6 +179,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         }
     }
     if (panel.isNotBlank()) ThreadPanel(chat, panel) { panel = "" }
+}
+
+@Composable private fun Disclosure(expanded: Boolean, label: String) {
+    val angle by animateFloatAsState(if (expanded) 0f else -90f, tween(170), label = "Action disclosure")
+    Icon(IconSet.KeyboardArrowDown, label, Modifier.size(18.dp).rotate(angle), tint = colors.onSurfaceVariant)
 }
 
 @Composable private fun ActionSummary(chat: Chat, group: List<Message>) {
@@ -200,8 +213,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         chat.expandedActions = if (expanded) chat.expandedActions - group.map { it.timelineKey }.toSet()
             else chat.expandedActions + group.last().timelineKey
     }.padding(vertical = 10.dp)) {
-        Icon(if (expanded) IconSet.KeyboardArrowDown else IconSet.KeyboardArrowRight,
-            if (expanded) "Collapse actions" else "Expand actions", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+        Disclosure(expanded, if (expanded) "Collapse actions" else "Expand actions")
         Text("${group.size} actions", fontSize = 14.sp, fontWeight = FontWeight.Medium,
             modifier = Modifier.padding(horizontal = 6.dp))
         Text(description, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
@@ -211,7 +223,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     }
 }
 
-private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("Copy", 24.dp, 24.dp, 24f, 24f).apply {
+internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("Copy", 24.dp, 24.dp, 24f, 24f).apply {
     path(stroke = SolidColor(Color.Black), strokeLineWidth = 1.7f) {
         moveTo(9f, 7f); lineTo(19f, 7f); lineTo(19f, 21f); lineTo(7f, 21f); lineTo(7f, 7f); close()
         moveTo(4f, 16f); lineTo(3f, 16f); lineTo(3f, 3f); lineTo(15f, 3f); lineTo(15f, 4f)
@@ -232,7 +244,7 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
                 expanded = !expanded
                 if (expanded) chat.expand(message)
             }.padding(vertical = 9.dp)) {
-                Icon(if (expanded) IconSet.KeyboardArrowDown else IconSet.KeyboardArrowRight, "Expand action", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                Disclosure(expanded, if (expanded) "Collapse action" else "Expand action")
                 val label = when (message.role) {
                     "image" -> "View image · ${first?.ref?.cleanName().orEmpty()}"
                     "command" -> "Ran  ${message.text}"
@@ -245,42 +257,46 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
                     fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (message.delivery.isNotBlank()) Sub(message.delivery)
             }
-            if (expanded) {
-                if (message.role == "agents" || message.role == "changes") message.links.forEach { ref ->
-                    TextButton({
-                        if (message.role == "agents") state.enterId(ref)
-                        else state.link(ref, chat.row.cwd, chat.id, force = state.online)
-                    }) { Text(ref, maxLines = 3, overflow = TextOverflow.Ellipsis) }
-                }
-                if (message.detail.isNotBlank()) {
-                    Surface(color = colors.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
-                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                            SelectionContainer {
-                                val text = if (message.role == "changes") androidx.compose.ui.text.buildAnnotatedString {
-                                    message.detail.lineSequence().take(4000).forEach { line ->
-                                        val start = length
-                                        appendLine(line)
-                                        if (line.startsWith("+") || line.startsWith("-")) addStyle(
-                                            androidx.compose.ui.text.SpanStyle(color = if (line.startsWith("+")) Color(0xff209764) else Color(0xffd85850)), start, length)
+            AnimatedVisibility(expanded,
+                enter = fadeIn(tween(150)) + expandVertically(tween(180), expandFrom = Alignment.Top),
+                exit = fadeOut(tween(100)) + shrinkVertically(tween(150), shrinkTowards = Alignment.Top)) {
+                Column {
+                    if (message.role == "agents" || message.role == "changes") message.links.forEach { ref ->
+                        TextButton({
+                            if (message.role == "agents") state.enterId(ref)
+                            else state.link(ref, chat.row.cwd, chat.id, force = state.online)
+                        }) { Text(ref, maxLines = 3, overflow = TextOverflow.Ellipsis) }
+                    }
+                    if (message.detail.isNotBlank()) {
+                        Surface(color = colors.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                SelectionContainer {
+                                    val text = if (message.role == "changes") androidx.compose.ui.text.buildAnnotatedString {
+                                        message.detail.lineSequence().take(4000).forEach { line ->
+                                            val start = length
+                                            appendLine(line)
+                                            if (line.startsWith("+") || line.startsWith("-")) addStyle(
+                                                androidx.compose.ui.text.SpanStyle(color = if (line.startsWith("+")) Color(0xff209764) else Color(0xffd85850)), start, length)
+                                        }
+                                    } else androidx.compose.ui.text.AnnotatedString(message.detail.take(64000))
+                                    Text(text, Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                                        fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp)
+                                }
+                                TextButton({ context.copyValue(message.detail) }) { Text("Copy details") }
+                                val urls = remember(message.detail) {
+                                    Regex("""https?://(?:localhost|127\.0\.0\.1|\[::1])(?::\d+)?(?:/[^\s<>"']*)?""")
+                                        .findAll(message.detail).map { it.value }.distinct().take(5).toList()
+                                }
+                                if (state.online) urls.forEach { url ->
+                                    TextButton({ state.app.linkPrompt = url }) {
+                                        Text("Forward $url", maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
-                                } else androidx.compose.ui.text.AnnotatedString(message.detail.take(64000))
-                                Text(text, Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
-                                    fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp)
-                            }
-                            TextButton({ context.copyValue(message.detail) }) { Text("Copy details") }
-                            val urls = remember(message.detail) {
-                                Regex("""https?://(?:localhost|127\.0\.0\.1|\[::1])(?::\d+)?(?:/[^\s<>"']*)?""")
-                                    .findAll(message.detail).map { it.value }.distinct().take(5).toList()
-                            }
-                            if (state.online) urls.forEach { url ->
-                                TextButton({ state.app.linkPrompt = url }) {
-                                    Text("Forward $url", maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
                     }
+                    message.parts.filter { it.ref.isNotBlank() || it.asset != null }.forEach { Embed(chat, it) }
                 }
-                message.parts.filter { it.ref.isNotBlank() || it.asset != null }.forEach { Embed(chat, it) }
             }
         }
         return
@@ -329,6 +345,15 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
     }
 }
 
+private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).apply {
+    path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.1f,
+        strokeLineCap = androidx.compose.ui.graphics.StrokeCap.Round,
+        strokeLineJoin = androidx.compose.ui.graphics.StrokeJoin.Round) {
+        moveTo(12f, 20f); verticalLineTo(4f)
+        moveTo(5f, 11f); lineTo(12f, 4f); lineTo(19f, 11f)
+    }
+}.build()
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable fun Composer(chat: Chat, browse: () -> Unit, options: () -> Unit, sheet: (String) -> Unit) {
     val state = chat.state
@@ -352,21 +377,35 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
     val canQueue = chat.canQueue
     val canSteer = chat.writable && chat.active.isNotBlank()
     val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
-    Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), shape = RoundedCornerShape(26.dp),
-        color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant), shadowElevation = 2.dp) {
-        Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-            if (chat.files.isNotEmpty()) Strip {
-                chat.files.forEachIndexed { i, file -> Action("${file.name.take(20)}  ×", enabled = !chat.sending) { chat.removeFile(i) } }
+    var focused by remember { mutableStateOf(false) }
+    val divider by animateColorAsState(if (focused) colors.primary.copy(alpha = .48f) else colors.outlineVariant,
+        tween(180), label = "Composer focus")
+    val sendColor by animateColorAsState(if (ready) colors.primary else colors.surfaceContainer,
+        tween(150), label = "Send availability")
+    val controlColor = colors.surfaceContainer
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 7.dp)) {
+        HorizontalDivider(Modifier.padding(horizontal = 5.dp), color = divider)
+        Column(Modifier.padding(top = 3.dp)) {
+            AnimatedVisibility(chat.files.isNotEmpty(), enter = expandVertically(tween(160)) + fadeIn(tween(130)),
+                exit = shrinkVertically(tween(140)) + fadeOut(tween(90))) {
+                Strip {
+                    chat.files.forEachIndexed { i, file ->
+                        Action("${file.name.take(20)}  ×", enabled = !chat.sending) { chat.removeFile(i) }
+                    }
+                }
             }
-            BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 12.dp),
-                textStyle = LocalTextStyle.current.copy(color = colors.onSurface), enabled = !chat.sending, maxLines = 6,
+            BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+                .padding(horizontal = 6.dp, vertical = 10.dp),
+                textStyle = LocalTextStyle.current.copy(color = colors.onSurface, fontSize = 16.sp,
+                    lineHeight = 24.sp, letterSpacing = 0.sp), enabled = !chat.sending, maxLines = 6,
                 cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
                     if (chat.draft.isEmpty()) Text(if (chat.state.demo) "Write Markdown or add media…" else if (chat.queueOnly) "Queue a follow-up…" else "Ask a follow-up…", color = colors.onSurfaceVariant)
                     inner()
                 })
             Line {
                 Box {
-                    Glyph(IconSet.Add, "Add files and options", !chat.sending) { add = true }
+                    IconButton({ add = true }, Modifier.drawBehind { drawCircle(controlColor, 19.dp.toPx()) },
+                        enabled = !chat.sending) { Icon(IconSet.Add, "Add files and options", Modifier.size(22.dp)) }
                     DropdownMenu(add, { add = false }) {
                         DropdownMenuItem({ Text("Photos and videos") }, {
                             add = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest())
@@ -381,7 +420,7 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
                         DropdownMenuItem({ Text("Send settings") }, { add = false; options() })
                     }
                 }
-                if (state.demo) Sub("Local only", Modifier.weight(1f))
+                if (state.demo) Sub("Local only", Modifier.weight(1f).padding(start = 9.dp))
                 else if (chat.queueOnly) {
                     Column(Modifier.weight(1f)) {
                         Sub(if (chat.locked) "Locked elsewhere" else "Queue only")
@@ -410,13 +449,13 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
                     FilledIconButton({ sheet("Interrupt") }) { Icon(IconSet.Clear, "Stop active turn") }
                 } else Box {
                     Box(Modifier.size(46.dp).clip(CircleShape)
-                        .background(if (ready) colors.primary else colors.surfaceContainerHighest)
+                        .drawBehind { drawCircle(sendColor, 20.dp.toPx()) }
                         .combinedClickable(enabled = ready, role = androidx.compose.ui.semantics.Role.Button,
                             onLongClickLabel = if (running) "Choose Queue or Steer" else null,
                             onLongClick = if (running) ({ choosing = true }) else null,
                             onClick = { if (available) send(intent) else choosing = true }),
                         contentAlignment = Alignment.Center) {
-                        Icon(IconSet.KeyboardArrowUp, "$intent message",
+                        Icon(sendArrow, "$intent message",
                             tint = if (ready) colors.onPrimary else colors.onSurfaceVariant)
                     }
                     DropdownMenu(choosing, { choosing = false }) {

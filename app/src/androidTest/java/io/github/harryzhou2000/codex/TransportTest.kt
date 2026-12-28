@@ -117,6 +117,17 @@ class TransportTest {
             next.getJSONObject("params")
         }
         val running = rpc("turn/start", input("Hello")).getJSONObject("turn").getString("id")
+        suspend fun waitForListedStatus(active: Boolean) = withTimeout(1800) {
+            // The initial index entry can arrive after the turn/start acknowledgement.
+            do {
+                val live = wire.call("thread/list", obj("includedThreadIds" to JSONArray().put(id),
+                    "currentAccountOnly" to true, "modelProviders" to JSONArray(), "sourceKinds" to allThreadSources()))
+                val row = live.entries().firstOrNull { it.str("id") == id }?.let(ThreadRow::from)
+                if (row?.active == active) break
+                delay(60)
+            } while (true)
+        }
+        waitForListedStatus(true)
         val queued = rpc("thread/queue/add", input("Later")).getJSONObject("queuedSubmission").getString("id")
         assertEquals(1, rpc("thread/queue/list").entries().size)
         rpc("thread/queue/delete", obj("queuedSubmissionId" to queued))
@@ -128,6 +139,7 @@ class TransportTest {
         val steering = input("One more detail").put("threadId", id).put("expectedTurnId", running)
         assertEquals(running, (peer ?: wire).call("turn/steer", steering).str("turnId"))
         assertEquals("completed", event("turn/completed").getJSONObject("turn").getString("status"))
+        waitForListedStatus(false)
         rpc("thread/name/set", obj("name" to "Mobile fixture"))
         rpc("thread/settings/update", obj("effort" to "medium"))
         val goal = rpc("thread/goal/set", obj("origin" to "user", "objective" to "Review demo", "status" to "paused"))

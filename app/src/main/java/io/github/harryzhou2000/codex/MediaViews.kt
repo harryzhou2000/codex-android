@@ -1,14 +1,15 @@
 package io.github.harryzhou2000.codex
 
-import androidx.activity.compose.BackHandler
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.webkit.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,139 +17,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
-
-import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Typeface
-import android.net.Uri
-import android.text.SpannableStringBuilder
-import android.text.method.LinkMovementMethod
-import android.text.style.ClickableSpan
-import android.text.style.URLSpan
-import android.view.View
-import android.webkit.*
-import android.widget.TextView
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.text.HtmlCompat
 import androidx.webkit.WebViewAssetLoader
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-
-@Composable fun Rich(html: String, link: (String) -> Unit) {
-    val onLink by rememberUpdatedState(link)
-    val fg = colors.onSurface.toArgb()
-    val tint = colors.primary.toArgb()
-    val spanned = remember(html) {
-        val content = SpannableStringBuilder(HtmlCompat.fromHtml(html, HtmlCompat.FROM_HTML_MODE_COMPACT))
-        while (content.isNotEmpty() && content.last() == '\n') content.delete(content.length - 1, content.length)
-        content.getSpans(0, content.length, URLSpan::class.java).forEach { span ->
-            val start = content.getSpanStart(span)
-            val end = content.getSpanEnd(span)
-            content.removeSpan(span)
-            content.setSpan(object : ClickableSpan() {
-                override fun onClick(widget: View) = onLink(span.url)
-            }, start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        content
-    }
-    AndroidView(factory = { context ->
-        TextView(context).apply {
-            textSize = 16f
-            setTextIsSelectable(true)
-            setLineSpacing(0f, 1.16f)
-            movementMethod = LinkMovementMethod.getInstance()
-            includeFontPadding = false
-        }
-    }, update = {
-        it.setTextColor(fg)
-        it.setLinkTextColor(tint)
-        if (it.tag !== spanned) { it.text = spanned; it.tag = spanned }
-    })
-}
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable fun PhotoStrip(content: @Composable () -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         content()
-    }
-}
-
-@Composable fun Markdown(chat: Chat, text: String) {
-    val blocks by produceState<List<Block>>(emptyList(), text) {
-        value = withContext(Dispatchers.Default) {
-            runCatching { Reader.blocks(text) }.getOrElse { listOf(Block.Code("text", text)) }
-        }
-    }
-    val state = chat.state
-    val context = LocalContext.current
-    if (blocks.isEmpty() && text.isNotBlank()) Text(text)
-    var skip = 0
-    blocks.forEachIndexed { index, block ->
-        if (index < skip) return@forEachIndexed
-        when (block) {
-            is Block.Rich -> Rich(block.html) { state.link(it, chat.row.cwd, chat.id) }
-            is Block.Media -> if (mediaType(block.ref).startsWith("image/")) {
-                var end = index + 1
-                while ((blocks.getOrNull(end) as? Block.Media)?.let { mediaType(it.ref).startsWith("image/") } == true) end++
-                skip = end
-                PhotoStrip {
-                    for (i in index until end) {
-                        val photo = blocks[i] as Block.Media
-                        Embed(chat, Part(ref = photo.ref, type = "image"), photo.title)
-                    }
-                }
-            } else Embed(chat, Part(ref = block.ref), block.title)
-            is Block.Table -> Surface(shape = RoundedCornerShape(12.dp), color = colors.surfaceContainer) {
-                Column(Modifier.horizontalScroll(rememberScrollState())) {
-                    block.rows.forEachIndexed { i, cells ->
-                        if (i > 0) HorizontalDivider()
-                        Row { cells.forEach { Text(it, Modifier.width(150.dp).padding(10.dp), fontSize = 14.sp,
-                            fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal) } }
-                    }
-                }
-            }
-            is Block.Code -> Surface(shape = RoundedCornerShape(12.dp), color = colors.surfaceContainer) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                    Line {
-                        Sub(block.lang.ifBlank { "Code" }, Modifier.weight(1f))
-                        if (block.lang.lowercase() in setOf("html", "md", "markdown")) TextButton({
-                            state.job {
-                                val asset = withContext(Dispatchers.IO) {
-                                    state.vault.document(block.source, if (block.lang == "html") "preview.html" else "preview.md")
-                                }
-                                state.show(asset, chat.row.cwd + "/inline")
-                            }
-                        }) { Text("Preview") }
-                        TextButton({ context.copyValue(block.source) }) { Text("Copy") }
-                    }
-                    Text(block.source, Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 14.dp),
-                        fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 19.sp)
-                }
-            }
-        }
     }
 }
 

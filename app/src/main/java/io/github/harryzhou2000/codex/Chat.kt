@@ -137,6 +137,14 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         obj("limit" to 1, "sortDirection" to "desc", "itemsView" to "notLoaded")).entries().firstOrNull()
 
     private fun updateTurn(turn: Json?) {
+        // A reconnect can re-read the same stopped turn while Resume checks it.
+        // A duplicate observation must not invalidate that check.
+        val stopped = stoppedTurn
+        if (active.isBlank() && stopped != null && turn != null && turn.str("id") == stopped.str("id") &&
+            turn.str("status") == stopped.str("status")) {
+            stoppedTurn = turn
+            return
+        }
         turnVersion++
         val next = turn?.takeIf { it.str("status") == "inProgress" }?.str("id").orEmpty()
         if (active != next || next.isEmpty()) { progressItem = ""; progress = "" }
@@ -321,26 +329,37 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         state.refresh()
     }
 
-    fun related() = state.job {
+    suspend fun related() {
         val found = mutableListOf<ThreadRow>()
-        var missing = false
-        if (state.online && state.experimental) {
+        var partial = !state.online || !state.experimental
+        if (!partial) {
+            val connection = state.wire
             for (field in listOf("parentThreadId", "attachedToThreadId")) {
-                var next = ""
+                var cursor = ""
+                var count = 0
                 try {
                     do {
-                        val page = state.wire.call("thread/list", obj(field to id, "modelProviders" to JSONArray(),
-                            "currentAccountOnly" to true, "limit" to 60, "cursor" to next.ifBlank { null }))
-                        val data = page.entries()
-                        if (data.any { it.str(field) != id }) { missing = true; break }
-                        found += data.map(ThreadRow::from)
-                        next = page.str("nextCursor")
-                    } while (next.isNotBlank() && found.size < 500)
-                } catch (_: RpcError) { missing = true }
+                        val page = connection.call("thread/list", relatedQuery(field, id, cursor))
+                        val rows = page.entries().map(ThreadRow::from)
+                        if (rows.any { (if (field == "parentThreadId") it.parent else it.attached) != id }) {
+                            partial = true
+                            break
+                        }
+                        found += rows
+                        count += rows.size
+                        cursor = page.str("nextCursor")
+                    } while (cursor.isNotBlank() && count < 500 && rows.isNotEmpty())
+                    if (cursor.isNotBlank()) partial = true
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    partial = true
+                }
             }
-        } else missing = true
-        relations = (found + state.rows.filter { it.parent == id || it.attached == id }).distinctBy { it.id }
-        relationNote = if (missing) "Showing available links only" else if (relations.isEmpty()) "No saved children" else ""
+            if (connection !== state.remote?.wire) return
+        }
+        val cached = if (partial) state.rows + relations else emptyList()
+        relations = (found + cached).filter { it.parent == id || it.attached == id }.distinctBy { it.id }
+        relationNote = if (partial) "Showing available links only" else ""
     }
 
     private suspend fun pages(method: String, args: Json): List<Json> {
@@ -563,7 +582,11 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             "thread/goal/cleared" -> goal = null
             "thread/queue/changed" -> loadQueue()
             "thread/compacted" -> usage = null
-            "turn/started" -> { updateTurn(p.getJSONObject("turn")); rerouted = "" }
+            "turn/started" -> {
+                updateTurn(p.getJSONObject("turn"))
+                state.includeRunningSessions()
+                rerouted = ""
+            }
             "turn/completed" -> {
                 val result = p.getJSONObject("turn")
                 if (active.isBlank() || result.str("id") == active) updateTurn(result)
@@ -592,3 +615,12 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         }
     }
 }
+
+// Unfiltered thread/list defaults to interactive sources and can hide spawned agents.
+internal fun allThreadSources() = JSONArray(listOf("cli", "vscode", "exec", "appServer", "subAgent",
+    "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"))
+
+internal fun relatedQuery(field: String, id: String, cursor: String) = obj(
+    field to id, "modelProviders" to JSONArray(), "currentAccountOnly" to true,
+    "sourceKinds" to allThreadSources(), "sortKey" to "recency_at", "sortDirection" to "desc",
+    "limit" to 60, "cursor" to cursor.ifBlank { null })

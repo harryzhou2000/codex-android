@@ -2,7 +2,7 @@
 
 A lightweight Kotlin and Compose client for your own Codex sessions. Android connects over SSH and runs `codex app-server proxy` on the host. The proxy speaks WebSocket over the SSH channel to the shared daemon. Your Codex login, model provider, tools and running work stay on the host. No extra bridge, bundled browser or public app-server port is required.
 
-**Preview 0.1.4** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
+**Preview 0.1.5** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
 
 ## Connect
 
@@ -20,7 +20,8 @@ The home screen groups sessions by project. Select a remote at the top, tap a pr
 **Options** contains account information, the per-remote send default, the file cache limit, accent colors, folder access, port forwarding and About. You can reach it from the session list or an open thread.
 
 - Open **⋮ → Options → Remote Codex account** to see the connected daemon's authentication type and, when available, ChatGPT email, plan and workspace. The SSH login is separate. These details are shown only while online and the client never requests an authentication token for this display.
-- Search titles or content, sort sessions, switch to archived sessions, or create a new session. Project names take precedence over paths. Browse related subagents, attached chats and forks. Thread actions include rename, fork, archive and restore.
+- Search titles or content, sort sessions, switch to archived sessions, or create a new session. Project names take precedence over paths. Open **Related chats** from the thread header. **Subagents** and **Side chats** each show the most recent activity first, with separate counts. Other attachments have their own tab when available. Parent and fork links stay above the tabs. Search results and offline project lists also separate these groups. Thread actions include rename, fork, archive and restore.
+- **Running**, **Needs approval**, **Needs input** and **Needs review** show live activity on the session list and in related chats. The app uses daemon events and periodically refreshes visible sessions while the list is open. Offline lists hide live indicators. A private Desktop process may not expose its activity through a separate daemon.
 - Opening a thread reads history without resuming. Scroll up to page back. Three or more consecutive actions in one turn collapse into a single line with counts and failure status. Expand the group and individual tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** from the thread or its project header opens the most specific matching project directory, falling back to the session directory within the host's readable root. The session list's **⋮ → Files** action still browses the whole approved directory.
 - **Queue without joining** works on eligible threads with server queue support. Type a follow-up in the composer and tap **Queue**, even when the thread says **Locked elsewhere**. Tap **Queue · N** above the chat to see pending messages. “Queued on host” confirms acceptance. An attached owner can pick it up after its turn or while idle. With no owner the input may wait until the thread resumes. Check the queue and history before resending. While a chat is open without joining, the app checks the host for updates every six seconds. A running turn shows **Thinking**, a short activity summary or a waiting status above the composer. A separate owner may expose less detail than a joined session.
 - **Join** resumes a session and may dispatch queued work or an active goal. A running turn alone does not establish a writer conflict. A conflicting writer is shown when reported by the daemon. Retry after that writer releases the session. The client never removes host locks.
@@ -45,6 +46,8 @@ For a remote project, use [Desktop's SSH connection](https://learn.chatgpt.com/d
 A local Desktop chat may instead belong to a private stdio process. Sharing history alone does not share that live server. See [upstream attachment discussion](https://github.com/openai/codex/issues/25914) and [writer conflicts](https://github.com/openai/codex/issues/56357). For those chats, try **Queue** while both processes share the same Codex home. Direct controls such as Steer and Interrupt require a shared server or releasing the other writer and joining here. This app does not patch Desktop, change its transport or bypass locks.
 
 ## Rendering and storage
+
+Chat renders Markdown with native Compose text and selectable code. It supports heading levels, nested lists and task markers, quotes, rules, strikethrough, links and horizontally scrollable tables. Fenced code supports copying, lightweight syntax coloring for common languages and previews of Markdown and HTML. The transparent composer keeps the model, permission and send controls below the draft. Tool details, related-chat tabs and the jump to the latest message use short transitions.
 
 Markdown links such as `[clip](demo.mp4)` stay inline as links. Use explicit embeds such as `![Photo](photo.jpg)`, `![Clip](demo.mp4)` and `![Track](music.wav)` for media widgets. Local paths refer to the SSH host. A user photo or embedded image opens full size when tapped. Consecutive photos share a row when space permits.
 

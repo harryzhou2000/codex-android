@@ -1,6 +1,7 @@
 package io.github.harryzhou2000.codex
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -13,18 +14,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import java.util.UUID
 import kotlinx.coroutines.delay
 
@@ -56,7 +59,7 @@ private val composeIcon = ImageVector.Builder("Compose", 24.dp, 24.dp, 24f, 24f)
     val tint = colors.primary
     val angle = rememberInfiniteTransition(label = "Session activity").animateFloat(
         0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "Activity angle")
-    Canvas(Modifier.size(16.dp).semantics { contentDescription = "Running" }) {
+    Canvas(Modifier.size(13.dp)) {
         drawArc(tint, angle.value, 264f, false, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
     }
 }
@@ -139,11 +142,13 @@ private val composeIcon = ImageVector.Builder("Compose", 24.dp, 24.dp, 24f, 24f)
                 if (!app.pending) TextButton(app::sample) { Text("Try the offline reader") }
             }
         } else {
-            if (searching) Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Search(state.search, if (state.contentSearch) "Search messages" else "Search sessions") { state.search = it }
-                if (state.experimental) Line {
-                    Checkbox(state.contentSearch, { state.contentSearch = it; state.refresh() })
-                    Sub("Search full text")
+            AnimatedVisibility(searching) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Search(state.search, if (state.contentSearch) "Search messages" else "Search sessions") { state.search = it }
+                    if (state.experimental) Line {
+                        Checkbox(state.contentSearch, { state.contentSearch = it; state.refresh() })
+                        Sub("Search full text")
+                    }
                 }
             }
             LaunchedEffect(state.search) {
@@ -213,11 +218,23 @@ private val composeIcon = ImageVector.Builder("Compose", 24.dp, 24.dp, 24f, 24f)
     val groups = remember(state.rows, state.projects, state.order) {
         val ordered = when (state.order) {
             Order.Name -> state.rows.sortedBy { it.title.lowercase() }
-            Order.Recent, Order.Updated -> state.rows.sortedByDescending { it.updated }
+            Order.Recent -> state.rows.sortedWith(byRecency)
+            Order.Updated -> state.rows.sortedByDescending { it.updated }
             Order.Oldest -> state.rows.sortedBy { it.created }
             Order.Created -> state.rows.sortedByDescending { it.created }
         }
         ordered.groupBy(state.projects::key)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(state, lifecycle, state.online) {
+        if (state.online && state.experimental) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(10_000)
+                if (state.projectScroll.isScrollInProgress) continue
+                val keys = state.projectScroll.layoutInfo.visibleItemsInfo.map { it.key }.toSet()
+                state.refreshVisible(state.rows.filter { it.id in keys }.map { it.id }.toSet())
+            }
+        }
     }
     val collapsed = state.collapsedProjects
     LazyColumn(modifier.fillMaxWidth(), state = state.projectScroll, contentPadding = PaddingValues(bottom = 18.dp)) {
@@ -229,36 +246,66 @@ private val composeIcon = ImageVector.Builder("Compose", 24.dp, 24.dp, 24f, 24f)
                     Line(Modifier.weight(1f).clickable { collapsed[id] = collapsed[id] != true }.padding(vertical = 12.dp)) {
                         Text(state.project(row), Modifier.weight(1f), fontWeight = FontWeight.Medium,
                             fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(if (collapsed[id] == true) IconSet.KeyboardArrowRight else IconSet.KeyboardArrowDown,
-                            "Toggle project", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                        val angle by animateFloatAsState(if (collapsed[id] == true) -90f else 0f,
+                            tween(180), label = "Project disclosure")
+                        Icon(IconSet.KeyboardArrowDown, "Toggle project", Modifier.size(20.dp).rotate(angle),
+                            tint = colors.onSurfaceVariant)
                     }
                     if (state.online) Glyph(composeIcon, "New session in project") { start(row) }
                 }
             }
-            if (collapsed[id] != true) items(rows, key = { it.id }) { entry ->
-                Line(Modifier.clickable { state.enter(entry) }.heightIn(min = 48.dp)
-                    .padding(start = 56.dp, end = 22.dp, top = 8.dp, bottom = 8.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text(entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
-                        val tag = when {
-                            state.inbox.pending.any { it.thread == entry.id } -> "Needs review"
-                            entry.status == "active · approval" -> "Waiting for approval"
-                            entry.status == "active · input" -> "Waiting for input"
-                            state.locks[entry.id] == true -> "Locked elsewhere"
-                            entry.restricted -> "Input restricted"
-                            entry.side -> "Side chat"
-                            entry.parent.isNotBlank() -> "Subagent"
-                            else -> ""
-                        }
-                        if (tag.isNotBlank()) Sub(tag, color = colors.primary)
-                    }
-                    if (entry.active && state.online) RunningIndicator()
+            if (collapsed[id] == true) return@forEach
+            items(rows.filter { it.kind == null }, key = { it.id }) { entry ->
+                SessionLine(state, entry) { state.enter(entry) }
+            }
+            for (kind in RelatedKind.entries) {
+                val children = rows.filter { it.kind == kind }.sortedWith(byRecency)
+                if (children.isEmpty()) continue
+                item("group/$id/$kind") {
+                    Sub(kind.label, Modifier.padding(start = 56.dp, top = 10.dp, bottom = 3.dp))
+                }
+                items(children, key = { it.id }) { entry ->
+                    SessionLine(state, entry) { state.enter(entry) }
                 }
             }
         }
         if (!state.busy && groups.isEmpty()) item { Sub("No sessions here", Modifier.padding(24.dp)) }
         if (state.next.isNotEmpty() && !state.busy) item {
             TextButton({ state.refresh(true) }, Modifier.fillMaxWidth()) { Text("Load more sessions") }
+        }
+    }
+}
+
+@Composable internal fun SessionLine(state: SessionState, entry: ThreadRow, related: Boolean = false,
+                                    open: () -> Unit) {
+    val activity = when {
+        !state.online -> null
+        state.inbox.pending.any { it.thread == entry.id } -> "Needs review"
+        entry.status == "active · approval" -> "Needs approval"
+        entry.status == "active · input" -> "Needs input"
+        state.running(entry) -> "Running"
+        else -> null
+    }
+    Line(Modifier.clickable(onClick = open).heightIn(min = 48.dp)
+        .padding(start = if (related) 20.dp else 56.dp, end = 20.dp, top = 8.dp, bottom = 8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(entry.title, maxLines = if (related) 2 else 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
+            val detail = when {
+                state.locks[entry.id] == true -> "Locked elsewhere"
+                entry.restricted -> "Input restricted"
+                else -> ""
+            }
+            val time = if (related && entry.recent > 0) android.text.format.DateUtils.getRelativeTimeSpanString(
+                entry.recent * 1000L, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS,
+                android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE).toString() else ""
+            val note = listOf(detail, time).filter { it.isNotEmpty() }.joinToString(" · ")
+            if (note.isNotBlank()) Sub(note)
+        }
+        if (activity != null) {
+            Spacer(Modifier.width(10.dp))
+            if (activity == "Running") RunningIndicator()
+            else Box(Modifier.size(7.dp).background(colors.primary, CircleShape))
+            Sub(activity, Modifier.padding(start = 6.dp), color = colors.primary)
         }
     }
 }

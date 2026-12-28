@@ -358,8 +358,14 @@ class SessionState(
                                 }
                                 account = next
                             }
-                            "thread/status/changed" -> index[id]?.let {
-                                remember(ThreadRow.from(Json(it.raw.toString()).put("status", p.get("status"))))
+                            "thread/status/changed" -> {
+                                fun updated(row: ThreadRow) = ThreadRow.from(Json(row.raw.toString()).put("status", p.get("status")))
+                                index[id]?.let { remember(updated(it)) }
+                                chats.values.forEach { owner ->
+                                    if (owner.relations.any { it.id == id }) owner.relations = owner.relations.map {
+                                        if (it.id == id) updated(it) else it
+                                    }
+                                }
                             }
                             "thread/name/updated" -> index[id]?.let {
                                 remember(ThreadRow.from(Json(it.raw.toString()).put("name", p.str("threadName", p.str("name")))))
@@ -522,6 +528,40 @@ class SessionState(
         }
     }
     fun project(row: ThreadRow) = projects.title(row)
+    fun running(row: ThreadRow) = row.active || chats[row.id]?.let { it.joined && it.active.isNotBlank() } == true
+
+    // A turn can be live before its first item reaches the daemon's persisted listing.
+    // Keep only joined main sessions in the unfiltered home during that gap.
+    fun includeRunningSessions() {
+        if (!online || archived || search.isNotBlank()) return
+        val missing = chats.values.filter { c ->
+            c.joined && c.active.isNotBlank() && c.row.kind == null && rows.none { it.id == c.id }
+        }
+        if (missing.isNotEmpty()) rows = missing.map { it.row } + rows
+    }
+
+    // Limit foreground refreshes to visible rows. Preserve the current scroll anchor and pagination.
+    suspend fun refreshVisible(visible: Set<String>) {
+        val source = remote ?: return
+        if (busy || !experimental || visible.isEmpty()) return
+        val serial = request
+        val ids = visible.take(100)
+        val page = try {
+            source.wire.call("thread/list", obj("includedThreadIds" to JSONArray(ids), "limit" to ids.size,
+                "currentAccountOnly" to true, "archived" to archived, "sourceKinds" to allThreadSources(),
+                "modelProviders" to JSONArray()))
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            return
+        }
+        if (source !== remote || serial != request) return
+        for (data in page.entries()) {
+            val row = ThreadRow.from(data)
+            val previous = index[row.id] ?: continue
+            if (row.id in visible && (row.status != previous.status || row.recent != previous.recent ||
+                row.updated != previous.updated || row.title != previous.title)) remember(row)
+        }
+    }
 
     fun refresh(more: Boolean = false) {
         val serial = ++request
@@ -539,6 +579,7 @@ class SessionState(
                 val args = obj("currentAccountOnly" to true, "modelProviders" to if (!full) JSONArray() else null,
                     "limit" to 30, "archived" to archived, "searchTerm" to term.ifBlank { null },
                     "includeAttachedThreads" to (experimental && term.isNotBlank()).takeIf { it },
+                    "sourceKinds" to if (experimental && term.isNotBlank()) allThreadSources() else null,
                     "cursor" to cursor.ifBlank { null }, "sortKey" to order.key,
                     "sortDirection" to order.dir)
                 val page = wire.call(if (full) "thread/search" else "thread/list", args)
@@ -546,6 +587,7 @@ class SessionState(
                 val data = page.entries().map { ThreadRow.from(it.optJSONObject("thread") ?: it) }
                 data.forEach(::remember)
                 rows = ((if (more) rows else emptyList()) + data).distinctBy { it.id }
+                includeRunningSessions()
                 next = page.str("nextCursor")
             } finally { if (serial == request) busy = false }
         }

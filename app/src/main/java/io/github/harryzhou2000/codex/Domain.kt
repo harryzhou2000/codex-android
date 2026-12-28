@@ -61,6 +61,16 @@ data class Host(
     }
 }
 
+enum class RelatedKind(val label: String) { Agent("Subagents"), Side("Side chats"), Other("Attached threads") }
+
+val byRecency = compareByDescending<ThreadRow> { it.recent }
+    .thenByDescending { it.updated }.thenByDescending { it.created }.thenByDescending { it.id }
+
+// Spawn and attachment metadata can coexist. Route each child to a single list.
+fun Collection<ThreadRow>.relatedGroups(owner: String): Map<RelatedKind, List<ThreadRow>> =
+    filter { it.id != owner && (it.parent == owner || it.attached == owner) }
+        .sortedWith(byRecency).distinctBy { it.id }.groupBy { it.kind ?: RelatedKind.Other }
+
 data class ThreadRow(
     val id: String, val name: String, val preview: String, val cwd: String,
     val project: String, val updated: Long, val created: Long, val status: String,
@@ -70,6 +80,13 @@ data class ThreadRow(
 ) {
     val title get() = name.ifBlank { preview.lineSequence().firstOrNull().orEmpty().take(100) }.ifBlank { "New session" }
     val active get() = status.startsWith("active")
+    val recent get() = raw.optLong("recencyAt", updated)
+    val kind get() = when {
+        side -> RelatedKind.Side
+        parent.isNotEmpty() || raw.optJSONObject("source")?.has("subAgent") == true -> RelatedKind.Agent
+        attached.isNotEmpty() -> RelatedKind.Other
+        else -> null
+    }
     companion object {
         fun from(o: Json): ThreadRow {
             val state = o.optJSONObject("status")
@@ -79,12 +96,15 @@ data class ThreadRow(
                 "waitingOnUserInput" in flags -> "active · input"
                 else -> state?.str("type") ?: "unknown"
             }
-            return ThreadRow(o.getString("id"), o.str("name", o.str("agentNickname")), o.str("preview"),
-                o.str("cwd"), o.str("projectId"), o.optLong("recencyAt", o.optLong("updatedAt")),
+            val spawn = o.optJSONObject("source")?.optJSONObject("subAgent")?.optJSONObject("thread_spawn")
+            val source = o.str("threadSource")
+            val name = o.str("name").ifBlank { o.str("agentNickname", spawn?.str("agent_nickname").orEmpty()) }
+            return ThreadRow(o.getString("id"), name, o.str("preview"),
+                o.str("cwd"), o.str("projectId"), o.optLong("updatedAt", o.optLong("createdAt")),
                 o.optLong("createdAt"), status, o.str("model"), o.str("reasoningEffort"),
-                o.str("modelProvider"), o.str("parentThreadId"), o.str("attachedToThreadId"),
+                o.str("modelProvider"), o.str("parentThreadId", spawn?.str("parent_thread_id").orEmpty()), o.str("attachedToThreadId"),
                 o.str("forkedFromId"), o.opt("canAcceptDirectInput") == false,
-                o.str("threadSource") == "tui_side_chat", Json().also { compact ->
+                source == "sideChat" || source == "side_chat" || source.endsWith("_side_chat"), Json().also { compact ->
                     o.keys().forEach { key -> if (key != "turns") compact.put(key, o.opt(key)) }
                 })
         }

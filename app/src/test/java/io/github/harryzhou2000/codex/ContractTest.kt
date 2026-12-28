@@ -40,13 +40,13 @@ class ContractTest {
         val blocks = Reader.blocks(user.text)
         assertEquals(blocks, Reader.blocks(reply.text))
         assertEquals(listOf("chart.png"), blocks.filterIsInstance<Block.Media>().map { it.ref })
-        val links = blocks.filterIsInstance<Block.Rich>().joinToString { it.html }
-        assertTrue(links.contains("mix.wav") && links.contains("vid.mp4"))
+        val links = blocks.filterIsInstance<Block.Rich>().flatMap { it.runs }.mapNotNull { it.link }
+        assertEquals(listOf("mix.wav", "vid.mp4"), links)
         val media = "![Track](mix.wav) ![Watch](vid.mp4) [Photo](chart.png)"
         assertEquals(listOf("mix.wav", "vid.mp4"), Reader.blocks(media).filterIsInstance<Block.Media>().map { it.ref })
         val page = Reader.page(media, true)
         assertTrue(page.html.contains("<audio") && page.html.contains("<video") && page.html.contains("<a href="))
-        assertEquals("2", blocks.filterIsInstance<Block.Table>().single().rows.last().last())
+        assertEquals("2", blocks.filterIsInstance<Block.Table>().single().rows.last().last().body.filterIsInstance<Block.Rich>().single().text)
         assertTrue(blocks.filterIsInstance<Block.Code>().single().source.contains("code.png"))
     }
 
@@ -167,7 +167,7 @@ class ContractTest {
         val doc = Reader.page("""<img src="file:///D:/work/test.png"><img src="file://example.com/test.jpg">""", false)
         assertEquals(listOf("/D:/work/test.png"),doc.refs.values.toList())
         assertTrue(Reader.blocks("http://localhost:2017/").filterIsInstance<Block.Rich>().any {
-            it.html.contains("href=\"http://localhost:2017/\"")
+            it.runs.any { run -> run.link == "http://localhost:2017/" }
         })
     }
 

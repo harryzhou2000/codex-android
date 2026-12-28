@@ -56,13 +56,14 @@ class ReaderUiTest {
                 "Update the release notes", "Render the lighting study").mapIndexed { n, name ->
                 val project = when (n) { in 0..2 -> "Studio"; in 3..6 -> "Android"; else -> "Graphics" }
                 ThreadRow.from(obj("id" to "sample-$n", "name" to name, "projectName" to project, "cwd" to "/work/$project",
-                    "status" to obj("type" to if (n == 0) "active" else "idle")))
+                    "recencyAt" to 1000 - n, "status" to obj("type" to if (n == 0) "active" else "idle")))
             }
             state.online = true
         }
         ui.onNodeWithText("Projects").assertIsDisplayed()
         ui.onNodeWithText("Ask Codex").assertIsDisplayed()
         ui.onNodeWithText("Desktop").assertIsDisplayed()
+        ui.onNodeWithText("Running").assertIsDisplayed()
         snapshot("projects")
         ui.onNodeWithText("Studio").performClick()
         ui.onNodeWithText("Prepare a new build").assertDoesNotExist()
@@ -73,6 +74,83 @@ class ReaderUiTest {
         ui.onNodeWithText("Add remote").assertExists()
         ui.onNodeWithText("Archived sessions").assertExists()
         ui.runOnIdle { state.online = false }
+    }
+
+    @Test fun markdownAndLinks() {
+        val chat = start()
+        val text = "## Offline playback\n\nThe **player** now looks up each clip by its `SHA-256` digest before opening a connection.\n\n" +
+            "- [x] Keep the original audio track\n- [ ] Check the subtitles on a phone\n\n" +
+            "> Pinned clips stay available when the cache is full.\n\n" +
+            "| Format | Playback | Size |\n| --- | --- | ---: |\n| MP4 | Inline | 8.2 MiB |\n| WAV | Inline | 320 KiB |\n\n" +
+            "[Open report](report.html)"
+        ui.runOnIdle { chat.messages = listOf(Message("reader", "assistant", listOf(Part(text)))) }
+        waitFor(hasText("Open report"))
+        ui.onNodeWithContentDescription("Completed").assertExists()
+        ui.onNodeWithContentDescription("Pending").assertExists()
+        ui.onNodeWithText("Offline playback").assertExists()
+        ui.onNodeWithText("8.2 MiB").assertIsDisplayed()
+        snapshot("markdown")
+        ui.onNodeWithText("Open report").performClick()
+        waitFor(hasContentDescription("Close viewer"))
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+        val code = "### Verify the build\n\n1. Open the project directory.\n2. Run the checks below.\n\n" +
+            "```kotlin\nval cached = cache.find(digest)\nif (cached != null) {\n    player.open(cached)\n}\n```\n\n" +
+            "The _full_ report is in `results.md`."
+        ui.runOnIdle { chat.messages = listOf(Message("code", "assistant", listOf(Part(code)))) }
+        waitFor(hasText("kotlin"))
+        ui.onNodeWithText("2.").assertIsDisplayed()
+        snapshot("code")
+        ui.onNodeWithText("Copy").performClick()
+        waitFor(hasText("Copied"))
+    }
+
+    @Test fun relatedTabsAndActivity() {
+        val demo = start().state
+        val now = System.currentTimeMillis() / 1000
+        val app = demo.app
+        ui.runOnIdle {
+            val state = SessionState(app, demo.host.copy(id = "temp", address = "Desktop"), null, demo.vault, "Demo")
+            app.disconnect()
+            app.session = state
+            state.enter(ThreadRow.from(obj("id" to "root", "name" to "Review the release", "cwd" to "/app",
+                "model" to "gpt-5.5", "reasoningEffort" to "high")), fresh = true)
+            state.chat!!.joined = true
+            state.online = true
+            fun child(name: String, age: Int, side: Boolean, active: Boolean) = ThreadRow.from(obj("id" to name,
+                "name" to name, "recencyAt" to now - age, "parentThreadId" to "root",
+                "attachedToThreadId" to if (side) "root" else null,
+                "threadSource" to if (side) "tui_side_chat" else null,
+                "status" to obj("type" to if (active) "active" else "idle")))
+            state.rows = listOf(child("Check media links", 3600, true, false), child("Run unit tests", 1200, false, false),
+                child("Review player controls", 120, false, true), child("Release notes", 60, true, true))
+        }
+        ui.onNodeWithContentDescription("Related chats").performClick()
+        waitFor(hasText("Review player controls"))
+        ui.onNodeWithText("Running").assertIsDisplayed()
+        ui.onNodeWithText("Release notes").assertDoesNotExist()
+        fun above(first: String, second: String) = assertTrue(ui.onNodeWithText(first).getUnclippedBoundsInRoot().top <
+            ui.onNodeWithText(second).getUnclippedBoundsInRoot().top)
+        above("Review player controls", "Run unit tests")
+        snapshot("agents")
+        ui.onNodeWithText("Side chats", substring = true).performClick()
+        ui.waitForIdle()
+        ui.onNodeWithText("Review player controls").assertDoesNotExist()
+        ui.onNodeWithText("Running").assertIsDisplayed()
+        above("Release notes", "Check media links")
+        snapshot("side")
+        ui.runOnIdle {
+            val chat = app.session!!.chat!!
+            chat.relations = chat.relations.map { row ->
+                if (row.title == "Release notes") row.copy(status = "active · approval")
+                else if (row.title == "Check media links") row.copy(status = "active · input")
+                else row
+            }
+        }
+        ui.onNodeWithText("Needs approval").assertIsDisplayed()
+        ui.onNodeWithText("Needs input").assertIsDisplayed()
+        ui.onNodeWithText("Release notes").performClick()
+        ui.waitUntil(5000) { app.session?.chat?.id == "Release notes" }
+        ui.runOnIdle { app.session!!.online = false }
     }
 
     @Test fun homeAndOptions() {

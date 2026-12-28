@@ -59,8 +59,7 @@ class ReaderTest {
                             "sortDirection" to "desc", "deferImages" to true))
                         assertTrue(history.has("data"))
                         for (field in listOf("parentThreadId", "attachedToThreadId")) {
-                            val children = wire.call("thread/list", obj(field to id, "limit" to 1,
-                                "currentAccountOnly" to true, "modelProviders" to org.json.JSONArray()))
+                            val children = wire.call("thread/list", relatedQuery(field, id, "").put("limit", 2))
                             assertTrue(children.entries().all { it.str(field) == id })
                         }
                     }
