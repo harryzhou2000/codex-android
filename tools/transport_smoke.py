@@ -73,11 +73,15 @@ def preview(tunnel, pin, clip):
         if not os.getenv("SSH_TEST_DEBUG_APK"):
             adb("install", "-r", str(apk / "preview/app-preview.apk"))
         adb("shell", "am", "start", "-W", "-n", f"{app}/.MainActivity")
-        find("Connect", True)
-        find("Host options", True)
+        find("Test computer")
+        find("Owned fixture")
+        find("More options", True)
+        find("Add remote")
+        find("Options", True)
         find("Remote Codex account")
         find("No account reported")
-        find("Close", True)
+        find("4 GiB")
+        find("Close options", True)
         find("Owned fixture", True)
         find("Embedded image")
         find("Cold photo")
@@ -94,7 +98,6 @@ def preview(tunnel, pin, clip):
         find("Close viewer", True)
         adb("shell", "am", "force-stop", app)
         adb("shell", "am", "start", "-W", "-n", f"{app}/.MainActivity")
-        find("Connect", True)
         find("Owned fixture", True)
         find("Other report", True)
         find("Reload file", True)
@@ -127,7 +130,7 @@ def preview(tunnel, pin, clip):
         find("Pause video")
         find("Retry join")
         find("Back", True)
-        find("+  New", True)
+        find("Ask Codex", True)
         find("Start session", True)
         find("editor", True)
         adb("shell", "input", "text", "Hello")
@@ -209,12 +212,16 @@ async def main():
                 return dest_host == "127.0.0.1" and dest_port in (port, args.local_page)
 
         tools = Path(__file__).resolve().parents[1] / ".toolchain"
-        with tempfile.TemporaryDirectory(dir=tools) as root, (
+        # Exercise POSIX ownership and modes on a native temporary filesystem.
+        posix = os.name == "posix" and args.sandbox and not args.wsl
+        with tempfile.TemporaryDirectory(dir=None if posix else tools) as root, (
             disposable(args.codex, root) if args.sandbox and not args.wsl else nullcontext([])
         ) as options:
             os.mkdir(os.path.join(root, "files"))
             # Native localImage paths must match the SFTP paths within the disposable chroot.
-            prefix = ("/" + Path(root).resolve().as_posix()).encode() if args.media or args.preview else b""
+            prefix = b""
+            if args.media or args.preview or posix:
+                prefix = ("/" + Path(root).resolve().as_posix().lstrip("/")).encode()
 
             class Files(asyncssh.SFTPServer):
                 def map_path(self, path):
@@ -245,7 +252,10 @@ async def main():
                     await asyncio.to_thread(test, "exercise", sshPort=tunnel, echoPort=port,
                                             pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl),
                                             mediaRoot=prefix.decode() + "/files", pagePort=args.local_page or 0,
-                                            media=int(args.media))
+                                            autoUpload=int(posix or args.media), media=int(args.media))
+                    if posix:
+                        assert (Path(root) / "isolated" / ".android-uploads").stat().st_mode & 0o777 == 0o700
+                        print("Verified private upload directory mode 0700", flush=True)
                     if args.wsl:
                         await asyncio.sleep(2)
                 finally:

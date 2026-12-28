@@ -1,11 +1,22 @@
 package io.github.harryzhou2000.codex
 
-import androidx.activity.compose.BackHandler
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -19,34 +30,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
-
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.os.Bundle
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
-import android.widget.Toast
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val workspace by viewModels<Workspace>()
@@ -64,6 +55,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         registerReceiver(lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) })
+        workspace.restoreRemote()
         setContent { RemoteApp(workspace) }
     }
     override fun onResume() {
@@ -123,16 +115,24 @@ fun Context.openUrl(link: String) {
 @Composable fun Field(value: String, label: String, secret: Boolean = false, lines: Int = 1, edit: (String) -> Unit) {
     OutlinedTextField(value, edit, Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = lines == 1,
         maxLines = lines, shape = RoundedCornerShape(13.dp),
+        keyboardOptions = if (secret) androidx.compose.foundation.text.KeyboardOptions(
+            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, autoCorrectEnabled = false
+        ) else androidx.compose.foundation.text.KeyboardOptions.Default,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
 }
-@Composable fun Panel(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+@Composable fun Panel(title: String, close: () -> Unit, secure: Boolean = false, page: Int? = null,
+                      content: @Composable ColumnScope.() -> Unit) {
+    val policy = if (secure) androidx.compose.ui.window.SecureFlagPolicy.SecureOn else androidx.compose.ui.window.SecureFlagPolicy.Inherit
+    Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = policy)) {
         Surface(Modifier.imePadding().padding(14.dp).widthIn(max = 540.dp).fillMaxWidth().heightIn(max = 720.dp),
-            shape = RoundedCornerShape(24.dp), color = colors.surface) {
+            shape = RoundedCornerShape(24.dp), color = colors.surfaceContainerLow,
+            contentColor = colors.onSurface, border = BorderStroke(1.dp, colors.outlineVariant)) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
                 Line { Title(title, Modifier.weight(1f)); Glyph(IconSet.Close, "Close", onClick = close) }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                key(page) {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                }
             }
         }
     }
@@ -149,7 +149,7 @@ fun Context.openUrl(link: String) {
     val dark = isSystemInDarkTheme()
     val tint = if (app.accent < 0) Color(app.accent) else Color(tones.getOrElse(app.accent) { tones.first() })
     val base = if (dark) darkColorScheme() else lightColorScheme()
-    val bg = if (dark) Color(0xff171717) else Color.White
+    val bg = if (dark) Color(0xff080808) else Color.White
     val fg = if (dark) Color(0xffeeeeee) else Color(0xff1e1f21)
     val muted = if (dark) Color(0xffb4b4b4) else Color(0xff67696e)
     val panel = if (dark) Color(0xff272729) else Color(0xfff3f4f5)
@@ -161,7 +161,8 @@ fun Context.openUrl(link: String) {
     }
     val context = LocalContext.current
     MaterialTheme(colorScheme = base.copy(background = bg, surface = bg, surfaceContainer = panel,
-        surfaceContainerHigh = panel, surfaceVariant = panel, onSurface = fg, onBackground = fg, onSurfaceVariant = muted,
+        surfaceContainerLow = if (dark) Color(0xff171719) else bg, surfaceContainerHigh = panel,
+        surfaceVariant = panel, onSurface = fg, onBackground = fg, onSurfaceVariant = muted, onPrimaryContainer = fg,
         outline = muted.copy(alpha = .55f), outlineVariant = muted.copy(alpha = .17f), primary = primary,
         secondary = primary, onPrimary = bg, surfaceTint = primary, primaryContainer = primary.copy(alpha = .12f))) {
         Surface(Modifier.fillMaxSize()) {
@@ -172,13 +173,19 @@ fun Context.openUrl(link: String) {
                     TextButton(app::cancelTransfer) { Text("Cancel") }
                 }
                 val session = app.session
-                if (session == null) HostList(app) else key(session) {
-                    WorkspaceScreen(session)
+                var options by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                if (session != null) RequestBanner(session)
+                when {
+                    options -> OptionsPage(app, session) { options = false }
+                    session == null -> SessionHome(app, null, { options = true }, {})
+                    else -> key(session) { WorkspaceScreen(session) { options = true } }
+                }
+                if (session != null) key(session) {
                     session.download?.let { DownloadFile(session, it) }
                     app.viewer?.let { Viewer(session, it) }
                     session.folderRequest?.let { request ->
                         Confirm("Read host folder?",
-                            "${session.host.display}\n${RemotePath.native(request.path)}\n\nRemember this folder and its subfolders for this host and account. Revoke access in Host options. Cached files remain available.",
+                            "${session.host.display}\n${RemotePath.native(request.path)}\n\nRemember this folder and its subfolders for this host and account. Revoke access in Options. Cached files remain available.",
                             "Allow folder", session::dismissFolder, request.accept)
                     }
                 }
@@ -186,7 +193,7 @@ fun Context.openUrl(link: String) {
             app.pinCheck?.let { (host, check) ->
                 var passphrase by remember { mutableStateOf("") }
                 var unlock by remember { mutableStateOf(false) }
-                if (unlock) Panel("Unlock imported key", { app.pinCheck = null }) {
+                if (unlock) Panel("Unlock imported key", { app.pinCheck = null }, secure = true) {
                     Field(passphrase, "Passphrase", secret = true) { passphrase = it }
                     Button({
                         app.open(host.copy(fingerprint = check.actual), passphrase.toByteArray())
@@ -211,6 +218,7 @@ fun Context.openUrl(link: String) {
                 context.openUrl(app.external)
                 app.external = ""
             }
+            app.session?.let { RequestPopup(it) }
             if (app.notice.isNotBlank()) AlertDialog(onDismissRequest = { app.notice = "" },
                 text = { Text(app.notice) }, confirmButton = { TextButton({ app.notice = "" }) { Text("OK") } })
         }
@@ -242,70 +250,8 @@ fun Context.openUrl(link: String) {
     }
 }
 
-@Composable fun HostList(app: Workspace) {
-    var edit by remember { mutableStateOf<Host?>(null) }
-    var remove by remember { mutableStateOf<Host?>(null) }
-    var password by remember { mutableStateOf<Host?>(null) }
-    fun newHost() { edit = Host(UUID.randomUUID().toString(), "", 22, "", "") }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item {
-            Spacer(Modifier.height(18.dp))
-            Surface(shape = shape, color = colors.primary, contentColor = colors.onPrimary) {
-                Text(">_", Modifier.padding(horizontal = 14.dp, vertical = 10.dp), fontFamily = FontFamily.Monospace,
-                    fontSize = 23.sp, fontWeight = FontWeight.Bold)
-            }
-            Spacer(Modifier.height(24.dp))
-            Text("Codex Remote", fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp)
-            Spacer(Modifier.height(6.dp))
-            Text("Connect to your Codex sessions over SSH.", color = colors.onSurfaceVariant)
-            Spacer(Modifier.height(16.dp))
-        }
-        items(app.hosts, key = { it.id }) { h ->
-            Surface(shape = shape, color = colors.surfaceContainer) {
-                Column(Modifier.padding(14.dp)) {
-                    Line {
-                        Title(h.display, Modifier.weight(1f))
-                        Glyph(IconSet.Edit, "Edit host") { edit = h }
-                        Glyph(IconSet.Delete, "Forget host") { remove = h }
-                    }
-                    Strip {
-                        Action("Connect", true, !app.pending) { if (h.imported) password = h else app.open(h) }
-                        Action("Offline", enabled = !app.pending) { app.open(h, offline = true) }
-                    }
-                }
-            }
-        }
-        item {
-            Button(::newHost, Modifier.fillMaxWidth().height(52.dp), enabled = !app.pending) {
-                Icon(IconSet.Add, null); Spacer(Modifier.width(6.dp)); Text("Add SSH host")
-            }
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(app::sample, Modifier.fillMaxWidth().height(52.dp), enabled = !app.pending) { Text("Try the offline reader") }
-            if (app.pending) TextButton(app::disconnect) { Text("Cancel connection") }
-        }
-        item {
-            Spacer(Modifier.height(12.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(24.dp))
-            AccentPicker(app)
-            Spacer(Modifier.height(28.dp))
-            Sub("Requires an SSH account and a running Codex app-server daemon. Host keys are pinned on this device.")
-        }
-    }
-    edit?.let { h -> HostForm(app, h) { edit = null } }
-    remove?.let { h -> Confirm("Forget ${h.address}?", "Remove the key, offline files and history from this device. Remove the public key from the host separately.", "Forget", { remove = null }) {
-        app.forget(h); remove = null
-    } }
-    password?.let { h ->
-        var secret by remember { mutableStateOf("") }
-        Panel("Unlock imported key", { password = null }) {
-            Field(secret, "Passphrase", secret = true) { secret = it }
-            Button({ app.open(h, secret.toByteArray()); secret = ""; password = null }) { Text("Connect") }
-        }
-    }
-}
-
 @Composable fun HostForm(app: Workspace, original: Host, close: () -> Unit) {
+    var nickname by remember { mutableStateOf(original.nickname) }
     var address by remember { mutableStateOf(original.address) }
     var user by remember { mutableStateOf(original.user) }
     var port by remember { mutableStateOf(original.port.toString()) }
@@ -320,7 +266,8 @@ fun Context.openUrl(link: String) {
         uri?.let { app.importKey(original.id, it) { imported = true } }
     }
     LaunchedEffect(original.id) { app.publicKey(original.id) }
-    Panel("SSH connection", close) {
+    Panel("SSH connection", close, secure = imported) {
+        Field(nickname, "Remote name (optional)") { nickname = it }
         Field(address, "Host or IP") { address = it.trim() }
         Field(port, "Port") { port = it.filter(Char::isDigit) }
         Field(user, "Username") { user = it }
@@ -337,8 +284,8 @@ fun Context.openUrl(link: String) {
             OutlinedButton({ context.copyValue(app.deviceKey) }, enabled = app.deviceKey.isNotEmpty()) { Text("Copy public key") }
         }
         Field(read, "Readable directory on host (optional)") { read = it }
-        Field(upload, "Private upload directory (optional)") { upload = it }
-        Sub("Leave the readable directory blank for project and session files. Set an absolute path to limit automatic reads. Both features use SFTP.")
+        Field(upload, "Upload folder override (optional)") { upload = it }
+        Sub("Leave both blank to read project files and create $UPLOAD_FOLDER inside the remote Codex home on first upload. Overrides use absolute paths.")
         Field(command, "Codex executable on host") { command = it }
         if (original.fingerprint.isNotBlank()) {
             Sub(original.fingerprint)
@@ -346,7 +293,7 @@ fun Context.openUrl(link: String) {
         }
         Button({
             val pin = if (address != original.address || port != original.port.toString() || reset) "" else original.fingerprint
-            app.open(original.copy(address = address, user = user.trim(), port = port.toInt(), root = read.trim(),
+            app.open(original.copy(nickname = nickname.trim(), address = address, user = user.trim(), port = port.toInt(), root = read.trim(),
                 upload = upload.trim(), launcher = command.trim(), imported = imported, fingerprint = pin), secret.toByteArray())
             secret = ""
             close()

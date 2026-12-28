@@ -1,22 +1,11 @@
 package io.github.harryzhou2000.codex
 
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -25,10 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
 
-import org.json.JSONArray
 
 @Composable fun ThreadPanel(chat: Chat, panel: String, close: () -> Unit) {
     val state = chat.state
@@ -115,7 +101,6 @@ import org.json.JSONArray
             "Model & permissions" -> SettingsPanel(chat, close)
             "Goal" -> GoalPanel(chat, close)
             "Queue" -> QueuePanel(chat)
-            "Request" -> RequestPanel(chat, close)
         }
     }
 }
@@ -264,45 +249,4 @@ import org.json.JSONArray
         }
         HorizontalDivider()
     } }
-}
-
-@Composable private fun RequestPanel(chat: Chat, close: () -> Unit) {
-    val state = chat.state
-    val req = state.approvals.firstOrNull { it.params.str("threadId") == chat.id }
-    if (req == null) { Sub("Already resolved"); return }
-    key(req.id) {
-        fun reply(result: Json) {
-            if (req in state.approvals && state.online) {
-                state.wire.answer(req.id, result)
-                state.approvals = state.approvals - req
-            }
-            close()
-        }
-        if (req.method == "item/tool/requestUserInput") {
-            val inputs = remember { mutableStateMapOf<String, String>() }
-            val questions = req.params.entries("questions")
-            questions.forEach { q ->
-                val key = q.str("id")
-                Text(q.str("question"))
-                q.entries("options").forEach { choice ->
-                    val label = choice.str("label")
-                    TextButton({ inputs[key] = label }) { Text(label) }
-                    Sub(choice.str("description"))
-                }
-                Field(inputs[key].orEmpty(), q.str("header"), q.optBoolean("isSecret"), 3) { inputs[key] = it }
-            }
-            Button({
-                val answers = Json()
-                inputs.forEach { (key, value) -> answers.put(key, obj("answers" to JSONArray(listOf(value)))) }
-                reply(obj("answers" to answers))
-            }, enabled = questions.all { !inputs[it.str("id")].isNullOrBlank() }) { Text("Send answers") }
-        } else {
-            Text(req.method)
-            Text(req.params.toString(2), fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-            Strip {
-                Action("Decline") { reply(obj("decision" to "decline")) }
-                Action("Allow once", true) { reply(obj("decision" to "accept")) }
-            }
-        }
-    }
 }

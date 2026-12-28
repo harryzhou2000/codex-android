@@ -27,7 +27,7 @@ class TransportTest {
         assumeTrue(args.getString("preview") == "1")
         check(android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.MODEL.contains("sdk", true))
         val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test",
-            args.getString("pin")!!, "", "/files")
+            args.getString("pin")!!, nickname = "Test computer")
         val prefs = context.getSharedPreferences("workspace", android.content.Context.MODE_PRIVATE)
         val original = JSONArray(prefs.getString("hosts", "[]"))
         val updated = JSONArray(original.objects().filterNot { it.str("id") == id })
@@ -39,13 +39,16 @@ class TransportTest {
             Keys(context).delete(id)
             context.filesDir.resolve("smoke.pub").delete()
         }
-        check(prefs.edit().putString("hosts", updated.toString()).commit())
+        check(prefs.edit().remove("launchRemote").putString("hosts", updated.toString()).commit())
     }
     @Test fun exercise() {
         val pin = args.getString("pin")
         assumeTrue(!pin.isNullOrBlank())
-        val folder = args.getString("mediaRoot") ?: "/files"
-        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, folder, folder)
+        val automatic = args.getString("autoUpload") == "1"
+        val root = args.getString("mediaRoot") ?: "/files"
+        val folder = if (automatic) root.substringBeforeLast('/') + "/isolated/$UPLOAD_FOLDER" else root
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, folder,
+            if (automatic) "" else folder)
         val keys = Keys(context)
         fun remote(h: Host) = Remote(h) { keys.attach(it, h, byteArrayOf()) }
         try {
@@ -58,6 +61,7 @@ class TransportTest {
                     assertTrue(ssh.wire.call("thread/list", obj("limit" to 1, "currentAccountOnly" to true)).has("data"))
                     val vault = Vault(context.cacheDir.resolve("test-vault"))
                     val doc = vault.document("sample", "test.md")
+                    assertEquals(folder, RemotePath.absolute(ssh.uploadDirectory))
                     val path = ssh.upload(doc, vault) {}
                     assertEquals(path, ssh.upload(doc, vault) {})
                     assertEquals(doc.digest, ssh.fetch(path, vault).digest)
@@ -280,7 +284,51 @@ class TransportTest {
                     scenario.onActivity { session.stopRelay() }
                 }
             }
+            verifyPrompts(session)
             scenario.onActivity { session.app.disconnect() }
+        }
+    }
+
+    private suspend fun verifyPrompts(session: SessionState) {
+        val rpc = session.wire
+        // Only the disposable model knows these markers. Never run the proposed command.
+        for (question in listOf(true, false)) {
+            val thread = rpc.call("thread/start", obj("approvalPolicy" to "on-request"))
+            check(thread.str("modelProvider") == "fixture")
+            val id = thread.getJSONObject("thread").getString("id")
+            val input = if (question) "QuestionFixture" else "ApprovalFixture"
+            val mode = if (question) obj("mode" to "plan", "settings" to obj("model" to "gpt-5.5")) else null
+            val started = rpc.call("turn/start", obj("threadId" to id, "collaborationMode" to mode,
+                "input" to JSONArray().put(obj("type" to "text", "text" to input))))
+            val turn = started.getJSONObject("turn").getString("id")
+            withTimeout(15000) {
+                while (session.inbox.visible == null) delay(100)
+                withContext(Dispatchers.Main) {
+                    val request = checkNotNull(session.inbox.visible)
+                    assertEquals(id, request.thread)
+                    assertEquals(turn, request.params.str("turnId"))
+                    if (question) {
+                        assertEquals(QUESTION, request.method)
+                        assertEquals("build", request.questions.single().str("id"))
+                        request.answers["build"] = "Debug"
+                        session.inbox.reply(request, request.answerResult())
+                    } else {
+                        assertEquals(COMMAND, request.method)
+                        assertTrue(request.params.str("command").contains("echo Fixture"))
+                        session.inbox.reply(request, request.decisions.single { it.label == "Stop turn" }.result)
+                    }
+                }
+                while (true) {
+                    delay(150)
+                    val status = rpc.call("thread/read", obj("threadId" to id, "includeTurns" to true))
+                        .getJSONObject("thread").entries("turns").lastOrNull { it.str("id") == turn } ?: continue
+                    if (status.str("status") == "inProgress") continue
+                    if (question) assertEquals("completed", status.str("status"))
+                    else assertEquals("interrupted", status.str("status"))
+                    break
+                }
+                assertTrue(session.inbox.pending.isEmpty())
+            }
         }
     }
 }

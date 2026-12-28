@@ -447,7 +447,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         val caps = capabilities
         val pending = Message(client, "user", listOfNotNull(text.takeIf { it.isNotBlank() }?.let { Part(it) }) +
             selected.map { asset ->
-                val path = bundle?.let { "${if (state.demo) "/example" else state.host.upload.trimEnd('/', '\\')}/$it/${asset.name}" }
+                val path = bundle?.let { "${if (state.demo) "/example" else (connection?.uploadDirectory ?: state.host.upload).trimEnd('/', '\\')}/$it/${asset.name}" }
                 Part(asset = asset, ref = path.orEmpty())
             }, client = client, delivery = if (selected.isEmpty()) "Sending" else "Uploading")
         state.app.transfer(if (selected.isEmpty()) "Sending" else "Uploading") {

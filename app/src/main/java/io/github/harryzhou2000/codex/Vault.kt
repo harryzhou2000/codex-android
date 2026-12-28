@@ -8,6 +8,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 
+const val DEFAULT_CACHE_BYTES = 4L shl 30
 private val hashRegex = Regex("[0-9a-f]{64}")
 fun String.cleanName(): String = substringBefore('?').substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
     .replace(Regex("[\\u0000-\\u001F<>:\"|?*]"), "_").takeLast(128).ifBlank { "attachment" }
@@ -41,7 +42,14 @@ fun mediaType(name: String, hint: String = ""): String =
 data class Draft(val text: String = "", val files: List<Asset> = emptyList())
 
 /** Store a private, profile-specific index separately from immutable file bytes. */
-class Vault(private val root: File, private val budget: Long = 512L shl 20) {
+class Vault(private val root: File, initialBudget: Long = DEFAULT_CACHE_BYTES) {
+    @Volatile var budget = initialBudget
+        private set
+    @Synchronized fun resize(bytes: Long) {
+        require(bytes > 0)
+        budget = bytes
+        evict(0)
+    }
     private val blobs = File(root, "content").apply { mkdirs() }
     private val index = File(root, "index").apply { mkdirs() }
     // The vault already partitions by profile, host key, account and Codex home.
@@ -129,7 +137,7 @@ class Vault(private val root: File, private val budget: Long = 512L shl 20) {
             val old = file.length()
             if (file.delete()) used -= old
         }
-        require(used + needed <= budget) { "Cache full. Unpin unused files before retrying." }
+        require(needed == 0L || used + needed <= budget) { "Cache full. Unpin unused files before retrying." }
     }
 
     fun ingest(input: InputStream, name: String, hint: String = "", expected: String? = null,

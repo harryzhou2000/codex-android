@@ -41,6 +41,22 @@ class Model(BaseHTTPRequestHandler):
         response_id = "resp_" + uuid.uuid4().hex
         item = dict(id="msg_" + uuid.uuid4().hex, type="message", role="assistant", content=[])
         event("response.created", response={"id": response_id})
+        if (b"QuestionFixture" in body or b"ApprovalFixture" in body) and b"function_call_output" not in body:
+            if b"QuestionFixture" in body:
+                tool = "request_user_input"
+                args = dict(questions=[dict(id="build", header="Build", question="Which build should I use?",
+                    options=[dict(label="Debug", description="For testing"),
+                             dict(label="Preview", description="For distribution")])])
+            else:
+                tool = "exec_command"
+                args = dict(cmd="echo Fixture", sandbox_permissions="require_escalated",
+                            justification="Run the fixture command?")
+            call = dict(id="fc_" + uuid.uuid4().hex, type="function_call", name=tool,
+                        arguments=json.dumps(args), call_id="call_" + uuid.uuid4().hex)
+            event("response.output_item.added", item={**call, "arguments": ""}, output_index=0)
+            event("response.output_item.done", item=call, output_index=0)
+            event("response.completed", response={"id": response_id, "status": "completed", "output": [call]})
+            return
         event("response.output_item.added", item=item, output_index=0)
         time.sleep(2)
         text = "Fixture **reply**"

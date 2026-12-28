@@ -48,15 +48,16 @@ fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
 data class Host(
     val id: String, val address: String, val port: Int, val user: String,
     val fingerprint: String, val root: String = "", val upload: String = "",
-    val launcher: String = "codex", val imported: Boolean = false
+    val launcher: String = "codex", val imported: Boolean = false, val nickname: String = ""
 ) {
+    val title get() = nickname.ifBlank { address }
     val display get() = "$user@$address"
     fun json() = obj("id" to id, "address" to address, "port" to port, "user" to user,
-        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported)
+        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported, "nickname" to nickname)
     companion object {
         fun from(o: Json) = Host(o.getString("id"), o.getString("address"), o.getInt("port"),
             o.getString("user"), o.str("pin"), o.str("root"), o.str("upload"),
-            o.str("launcher", "codex"), o.optBoolean("imported"))
+            o.str("launcher", "codex"), o.optBoolean("imported"), o.str("nickname"))
     }
 }
 
@@ -141,7 +142,10 @@ class Projects(val all: List<Project> = emptyList()) {
         if (row == null) return@buildSet
         fileRoot(row)?.let(::add)
         RemotePath.grantable(row.cwd)?.let(::add)
-        home?.let { RemotePath.grantable(it) }?.let { add("$it/generated_images") }
+        home?.let { RemotePath.grantable(it) }?.let {
+            add("$it/generated_images")
+            if (host.upload.isBlank()) add("$it/$UPLOAD_FOLDER")
+        }
     }
 
     fun key(row: ThreadRow): String {

@@ -2,6 +2,7 @@ package io.github.harryzhou2000.codex
 
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsActions
 import kotlinx.coroutines.runBlocking
 import android.graphics.Color
 import android.view.View
@@ -12,6 +13,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -21,7 +23,7 @@ import java.io.ByteArrayOutputStream
 class ReaderUiTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
     private fun start(): Chat {
-        ui.onNodeWithText("Try the offline reader").performScrollTo().performClick()
+        ui.onNodeWithText("Try the offline reader").performClick()
         val app = ui.runOnIdle { ViewModelProvider(ui.activity)[Workspace::class.java] }
         ui.waitUntil(10000) { app.session?.chat?.messages?.isNotEmpty() == true }
         val chat = app.session!!.chat!!
@@ -32,11 +34,176 @@ class ReaderUiTest {
         ui.waitUntil(10000) { ui.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
     }
 
+    private fun snapshot(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("screenshots") != "1") return
+        ui.waitForIdle()
+        // Android window animations run outside Compose's test clock.
+        android.os.SystemClock.sleep(450)
+        val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        ui.activity.cacheDir.resolve("$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test fun projectHome() {
+        val state = start().state
+        ui.runOnIdle { state.pop() }
+        ui.onNodeWithText("Offline projects").assertIsDisplayed()
+        // Populate only in-memory demo rows. No saved profile or external SSH connection.
+        ui.runOnIdle {
+            state.app.hosts = listOf(state.host.copy(nickname = "Desktop"),
+                state.host.copy(id = "secondary", nickname = "Linux"), state.host.copy(id = "portable", nickname = "Laptop"))
+            state.rows = listOf("Review the project timeline", "Prepare a new build", "Check the mobile layout",
+                "Add offline playback", "Compare the preview with the original design", "Improve image thumbnails",
+                "Update the release notes", "Render the lighting study").mapIndexed { n, name ->
+                val project = when (n) { in 0..2 -> "Studio"; in 3..6 -> "Android"; else -> "Graphics" }
+                ThreadRow.from(obj("id" to "sample-$n", "name" to name, "projectName" to project, "cwd" to "/work/$project",
+                    "status" to obj("type" to if (n == 0) "active" else "idle")))
+            }
+            state.online = true
+        }
+        ui.onNodeWithText("Projects").assertIsDisplayed()
+        ui.onNodeWithText("Ask Codex").assertIsDisplayed()
+        ui.onNodeWithText("Desktop").assertIsDisplayed()
+        snapshot("projects")
+        ui.onNodeWithText("Studio").performClick()
+        ui.onNodeWithText("Prepare a new build").assertDoesNotExist()
+        ui.onNodeWithText("Studio").performClick()
+        ui.onNodeWithText("Prepare a new build").assertIsDisplayed()
+        ui.onNodeWithContentDescription("More options").performClick()
+        ui.onNodeWithText("Manage remotes").assertExists()
+        ui.onNodeWithText("Add remote").assertExists()
+        ui.onNodeWithText("Archived sessions").assertExists()
+        ui.runOnIdle { state.online = false }
+    }
+
+    @Test fun homeAndOptions() {
+        val app = ui.runOnIdle { ViewModelProvider(ui.activity)[Workspace::class.java] }
+        val original = app.cacheLimit
+        ui.onNodeWithContentDescription("More options").performClick()
+        ui.onNodeWithText("Add remote").assertExists()
+        ui.onNodeWithText("Options").performClick()
+        try {
+            ui.onNodeWithText("4 GiB").performScrollTo().performClick()
+            assertEquals(DEFAULT_CACHE_BYTES, app.cacheLimit)
+            snapshot("options")
+            ui.onNodeWithText("Custom size").performScrollTo().performClick()
+            val editor = ui.onNode(hasSetTextAction() and hasAnyAncestor(isDialog()))
+            editor.performTextReplacement("63")
+            ui.onNodeWithText("Apply").assertIsNotEnabled()
+            editor.performTextReplacement("768")
+            ui.onNodeWithText("Apply").performScrollTo().performClick()
+            assertEquals(768L shl 20, app.cacheLimit)
+            assertEquals(768L shl 20, ui.runOnIdle { Workspace(ui.activity.application).cacheLimit })
+            ui.onNodeWithText("About").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithText("Source and documentation").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithContentDescription("Close options").performClick()
+            val state = start().state
+            assertEquals(768L shl 20, state.vault.budget)
+        } finally {
+            ui.runOnIdle { app.changeCacheLimit(original) }
+        }
+    }
+
+    @Test fun questionAndOverlappingRequests() {
+        val chat = start()
+        val inbox = chat.state.inbox
+        val sent = mutableListOf<Json>()
+        val questions = JSONArray()
+            .put(obj("id" to "build", "header" to "Build", "question" to "Which build should I use?",
+                "options" to JSONArray().put(obj("label" to "Preview", "description" to "Minified for testing"))
+                    .put(obj("label" to "Debug", "description" to "Includes debugging tools"))))
+            .put(obj("id" to "label", "header" to "Label", "question" to "How should I name it?",
+                "isOther" to true, "options" to JSONArray().put(obj("label" to "Latest"))))
+        val question = Approval(0, QUESTION, obj("threadId" to chat.id, "questions" to questions)) { sent.add(it) }
+        ui.runOnIdle { inbox.receive(question) }
+        ui.onNodeWithText("Next").assertIsNotEnabled()
+        ui.onNodeWithText("Minified for testing").performClick()
+        snapshot("question")
+        ui.onNodeWithText("Next").performClick()
+        ui.onNodeWithText("Write another answer").performClick()
+        ui.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput("Trial")
+        ui.onNodeWithText("Back").performScrollTo().performClick()
+        ui.onNodeWithText("Next").performScrollTo().performClick()
+        ui.onNodeWithText("Trial").assertExists()
+        ui.runOnIdle {
+            inbox.receive(Approval(1, COMMAND, obj("threadId" to "another", "command" to "pwd")) { sent.add(it) })
+        }
+        ui.onNodeWithText("Review later").performScrollTo().performClick()
+        ui.onNodeWithText("pwd").assertIsDisplayed()
+        ui.runOnIdle { inbox.resolve(1, "another") }
+        ui.onNodeWithText("Review").performClick()
+        ui.onNodeWithText("Send answers").performScrollTo().performClick()
+        ui.waitForIdle()
+        val data = sent.single().getJSONObject("answers")
+        assertEquals("Preview", data.getJSONObject("build").getJSONArray("answers").getString(0))
+        assertEquals("Trial", data.getJSONObject("label").getJSONArray("answers").getString(0))
+        assertTrue(inbox.pending.isEmpty())
+    }
+
+    @Test fun approvalsAndPermissions() {
+        val chat = start()
+        val inbox = chat.state.inbox
+        val sent = mutableListOf<Json>()
+        fun prompt(id: Int, method: String, p: Json) = ui.runOnIdle {
+            inbox.receive(Approval(id, method, p.put("threadId", chat.id)) { sent.add(it) })
+        }
+        prompt(1, COMMAND, obj("reason" to "Run tests?", "command" to "./gradlew test", "cwd" to "/example",
+            "availableDecisions" to JSONArray().put("accept").put("decline")))
+        ui.onNodeWithText("Run tests?").assertIsDisplayed()
+        snapshot("approval")
+        ui.onNodeWithText("Allow for session").assertDoesNotExist()
+        ui.onNodeWithText("Allow once").performClick()
+        ui.runOnIdle {
+            chat.messages = listOf(Message("edit", "changes", listOf(Part("Edited a file")), "change", detail = "+line added"))
+        }
+        prompt(2, FILES, obj("turnId" to "change", "itemId" to "edit", "grantRoot" to "/docs"))
+        ui.onNodeWithText("+line added").assertIsDisplayed()
+        ui.onNodeWithText("Allow write access").performScrollTo().performClick()
+        ui.onNodeWithText("Cancel").performClick()
+        ui.onNodeWithText("Decline").performScrollTo().performClick()
+        prompt(3, PERMISSIONS, obj("permissions" to obj("network" to obj("enabled" to true))))
+        ui.onNodeWithText("Allow for session").performScrollTo().performClick()
+        ui.onNodeWithText("Cancel").performClick()
+        ui.onNodeWithText("Allow for session").performScrollTo().performClick()
+        ui.onNodeWithText("Confirm").performClick()
+        ui.waitForIdle()
+        assertEquals(3, sent.size)
+        assertEquals("accept", sent[0].getString("decision"))
+        assertEquals("decline", sent[1].getString("decision"))
+        assertEquals("session", sent[2].getString("scope"))
+        assertTrue(sent[2].getJSONObject("permissions").getJSONObject("network").getBoolean("enabled"))
+    }
+
+    @Test fun toolFormValidatesTypedAnswers() {
+        val chat = start()
+        val schema = obj("type" to "object", "required" to JSONArray().put("platform").put("count"),
+            "properties" to obj("platform" to obj("type" to "array", "minItems" to 1, "maxItems" to 2,
+                "items" to obj("enum" to JSONArray().put("Android").put("Linux"))),
+                "count" to obj("type" to "integer", "minimum" to 1, "maximum" to 3)))
+        val sent = mutableListOf<Json>()
+        ui.runOnIdle {
+            chat.state.inbox.receive(Approval(9, ELICIT, obj("threadId" to chat.id, "serverName" to "builder",
+                "mode" to "form", "requestedSchema" to schema)) { sent.add(it) })
+        }
+        ui.onNodeWithText("Send to tool").assertIsNotEnabled()
+        ui.onNodeWithText("Android").performClick()
+        val input = ui.onNode(hasSetTextAction() and hasAnyAncestor(isDialog()))
+        input.performTextReplacement("6")
+        ui.onNodeWithText("Send to tool").assertIsNotEnabled()
+        input.performTextReplacement("2")
+        ui.onNodeWithText("Send to tool").performScrollTo().performClick()
+        ui.waitForIdle()
+        val content = sent.single().getJSONObject("content")
+        assertEquals(listOf("Android"), content.getJSONArray("platform").strings())
+        assertEquals(2L, content.get("count"))
+    }
+
     @Test fun sendAndInspectTools() {
         val chat = start()
         val text = "**Test** " + System.nanoTime()
-        ui.onNode(hasSetTextAction()).performTextInput(text)
-        ui.onNodeWithContentDescription("Send message").performClick()
+        ui.onNode(hasSetTextAction()).performTextReplacement(text)
+        ui.runOnIdle { assertEquals(text, chat.draft) }
+        // The IME can move the composer between an injected pointer down and up.
+        ui.onNodeWithContentDescription("Send message").assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         ui.waitUntil(6000) { chat.messages.lastOrNull()?.text == text }
         ui.runOnIdle {
             ui.activity.currentFocus?.let { view ->
@@ -112,7 +279,7 @@ class ReaderUiTest {
             ui.onNodeWithContentDescription("Add files and options").performClick()
             ui.onNodeWithText("Send settings").performClick()
             ui.onNodeWithText("Steer").performClick()
-            ui.onNodeWithContentDescription("Close").performClick()
+            ui.onNodeWithContentDescription("Close options").performClick()
             assertEquals("Steer", state.app.sendDefault(state.host))
             ui.onNode(hasSetTextAction()).performTextInput("follow up")
             ui.onNodeWithContentDescription("Steer message").performTouchInput { longClick() }

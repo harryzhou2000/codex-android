@@ -102,12 +102,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                                 if (chat.joined) add("Leave session")
                             }
                         }
-                        add("Host options")
+                        add("Options")
                     }
                     items.forEach { label -> DropdownMenuItem({ Text(label) }, {
                         menu = false
                         when (label) {
-                            "Host options" -> options()
+                            "Options" -> options()
                             "Refresh" -> chat.refresh()
                             "Files" -> browse()
                             "Leave session" -> chat.detach()
@@ -152,9 +152,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         chat.activity?.let { label ->
             Text(label, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 color = colors.onSurfaceVariant, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        state.approvals.firstOrNull { it.params.str("threadId") == chat.id }?.let { approval ->
-            Button({ panel = "Request" }, Modifier.fillMaxWidth().padding(horizontal = 15.dp)) { Text("Review pending request") }
         }
         if (chat.writable && chat.active.isBlank()) chat.stoppedTurn?.let { stopped ->
             Line(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
@@ -438,7 +435,7 @@ private val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder("
         }
         val linked = if (chat.files.any { it.mime == "text/html" || it.mime == "text/markdown" })
             "\n\nSelect sibling files together to preserve relative links. Filenames will be kept." else ""
-        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail$linked\n\nFiles stay in the configured upload directory. File links do not send the media as model input.", "Continue", { confirm = null }) {
+        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail$linked\n\nFiles stay in ${state.remote?.uploadDirectory ?: state.host.upload}. File links do not send the media as model input.", "Continue", { confirm = null }) {
             confirm = null
             if (target == chat.active) chat.submit(requested)
             else chat.state.app.notice = "Turn changed. Review the draft."

@@ -12,6 +12,8 @@ import java.io.Closeable
 import java.security.MessageDigest
 import java.util.UUID
 
+const val UPLOAD_FOLDER = ".android-uploads"
+
 class HostCheck(val actual: String, val changed: Boolean) : Exception("Verify SSH server fingerprint")
 data class Entry(val path: String, val folder: Boolean, val size: Long = 0)
 
@@ -69,6 +71,9 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     var experimental = true
         private set
 
+    var uploadDirectory: String = host.upload
+        private set
+
     suspend fun connect(): Json {
         val pin = Pin(host.fingerprint)
         ssh.hostKeyRepository = pin
@@ -99,7 +104,10 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         exec.setCommand("$launcher app-server proxy")
         wire = Wire(exec.inputStream, exec.outputStream)
         exec.connect(12_000)
-        return wire.initialize(optIn)
+        return wire.initialize(optIn).also { result ->
+            val home = RemotePath.grantable(result.str("codexHome"))
+            if (host.upload.isBlank() && home != null) uploadDirectory = RemotePath.native("$home/$UPLOAD_FOLDER")
+        }
     }
 
     fun forward(target: LocalUrl): Int = session.setPortForwardingL("127.0.0.1", 0, target.host, target.port)
@@ -145,7 +153,7 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         }
     }
 
-    fun fetch(path: String, vault: Vault, maxSize: Long = 512L shl 20,
+    fun fetch(path: String, vault: Vault, maxSize: Long = vault.budget,
               folders: Collection<String> = emptyList(), progress: (Long) -> Unit = {}): Asset = sftp {
         val selected = RemotePath.absolute(path)
         val root = requireNotNull(readRoot(selected, folders)) { "Outside the approved media directory" }
@@ -183,9 +191,22 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     }
 
     fun upload(asset: Asset, vault: Vault, bundle: String? = null, progress: (Long) -> Unit): String = sftp {
-        require(host.upload.isNotBlank()) { "Set a private host upload directory first" }
-        val folder = RemotePath.absolute(host.upload)
-        require(folder != "/" && stat(folder).isDir) { "Choose an existing private upload directory" }
+        val folder = requireNotNull(RemotePath.grantable(uploadDirectory)) { "The daemon did not report a usable Codex home. Set an upload folder in Edit remote." }
+        if (host.upload.isBlank()) {
+            val parent = folder.substringBeforeLast('/')
+            try { lstat(folder) } catch (e: SftpException) {
+                if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e
+                mkdir(folder)
+            }
+            val attrs = lstat(folder)
+            check(attrs.isDir && !attrs.isLink && realpath(folder) == realpath(parent).trimEnd('/') + "/$UPLOAD_FOLDER") {
+                "Unexpected upload destination. Check the Codex home."
+            }
+            if (!folder.matches(Regex("^/[A-Za-z]:/.*")) && (attrs.permissions and 511) != 448) {
+                chmod(448, folder)
+                check((lstat(folder).permissions and 511) == 448) { "Upload directory must be private" }
+            }
+        } else require(stat(folder).isDir) { "Clear the upload folder override or choose an existing directory" }
         val ext = asset.name.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,10}")) } ?: "bin"
         val dest = if (bundle == null) "$folder/${asset.digest}.$ext" else {
             require(bundle.matches(Regex("docs-[a-f0-9]{64}")))

@@ -27,6 +27,23 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     private val resolver = app.contentResolver
     var accent by mutableIntStateOf(prefs.getInt("accent", 0))
     var hosts by mutableStateOf(JSONArray(prefs.getString("hosts", "[]")).objects().map(Host::from))
+    var cacheLimit by mutableLongStateOf(prefs.getLong("cacheLimit", DEFAULT_CACHE_BYTES))
+        private set
+    var cacheRevision by mutableIntStateOf(0)
+        private set
+    private val resizeLock = Mutex()
+    fun changeCacheLimit(bytes: Long) {
+        require(bytes in (64L shl 20)..(1024L shl 30))
+        cacheLimit = bytes
+        prefs.edit().putLong("cacheLimit", bytes).apply()
+        val vault = session?.vault ?: return
+        task {
+            resizeLock.withLock {
+                withContext(Dispatchers.IO) { vault.resize(cacheLimit) }
+                cacheRevision++
+            }
+        }
+    }
     var notice by mutableStateOf("")
     var pinCheck by mutableStateOf<Pair<Host, HostCheck>?>(null)
     var pending by mutableStateOf(false)
@@ -39,6 +56,18 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     private var connectionJob: Job? = null
     private var transferJob: Job? = null
 
+    private var restored = false
+    fun restoreRemote() {
+        if (restored) return
+        restored = true
+        val id = prefs.getString("launchRemote", hosts.firstOrNull()?.id)
+        val host = hosts.find { it.id == id && !it.imported && it.fingerprint.isNotBlank() } ?: return
+        open(host)
+    }
+    fun stopRemote() {
+        prefs.edit().putString("launchRemote", "").apply()
+        disconnect()
+    }
     fun sendDefault(host: Host) = prefs.getString("send/${host.id}", null) ?: "Queue"
     fun saveDefault(host: Host, mode: String) {
         require(mode == "Queue" || mode == "Steer")
@@ -104,10 +133,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                     host.cacheScope(result.str("codexHome"), checkNotNull(owner))
                         .also { prefs.edit().putString(profile, it).apply() }
                 } else prefs.getString(profile, "offline")!!
-                val vault = withContext(Dispatchers.IO) { Vault(storage.resolve(profile).resolve(scope)) }
+                val vault = withContext(Dispatchers.IO) { Vault(storage.resolve(profile).resolve(scope), cacheLimit).also { it.resize(cacheLimit) } }
                 val opened = SessionState(this@Workspace, host, remote, vault, result?.str("platformOs").orEmpty(), owner, result?.str("codexHome"))
                 session = opened
                 if (!offline) persist(host)
+                prefs.edit().putString("launchRemote", if (offline) "" else host.id).apply()
                 opened.load()
                 remote = null
             } catch (e: HostCheck) {
@@ -134,7 +164,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     fun sample() {
         disconnect()
         val host = Host("demo", "Sample workspace", 22, "local", "")
-        val vault = Vault(storage.resolve("demo"))
+        val vault = Vault(storage.resolve("demo"), cacheLimit).also { it.resize(cacheLimit) }
         val state = SessionState(this, host, null, vault, "Demo")
         session = state
         state.sample()
@@ -166,7 +196,6 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
 fun Exception.display() = (message ?: javaClass.simpleName).take(400)
 data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false)
-data class Approval(val id: Any, val method: String, val params: Json)
 
 class SessionState(
     val app: Workspace, val host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
@@ -197,6 +226,8 @@ class SessionState(
     val wire get() = checkNotNull(remote?.wire?.takeIf { online }) { "Offline" }
     var rows by mutableStateOf(listOf<ThreadRow>())
     var projects by mutableStateOf(Projects())
+    val collapsedProjects = mutableStateMapOf<String, Boolean>()
+    val projectScroll = androidx.compose.foundation.lazy.LazyListState()
     private var projectLoad: Job? = null
     var search by mutableStateOf("")
     var contentSearch by mutableStateOf(false)
@@ -244,7 +275,12 @@ class SessionState(
         }
     }
     var forward by mutableStateOf<Pair<LocalUrl, Int>?>(null)
-    var approvals by mutableStateOf(listOf<Approval>())
+    val inbox = RequestInbox()
+    fun requestThread(request: Approval) = chats[request.thread]?.row?.title ?: index[request.thread]?.title
+        ?: request.thread.ifBlank { "Remote session" }
+    fun requestDetails(request: Approval): String? = chats[request.thread]?.messages?.lastOrNull {
+        it.id == request.params.str("itemId") && it.turn == request.params.str("turnId")
+    }?.detail?.takeIf { it.isNotBlank() }
     var defaultMode by mutableStateOf(app.sendDefault(host))
         private set
     fun chooseDefault(mode: String) {
@@ -298,9 +334,13 @@ class SessionState(
                         val method = event.str("method")
                         val p = event.optJSONObject("params") ?: continue
                         if (event.has("id")) {
-                            if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput"))
-                                approvals = approvals + Approval(event.get("id"), method, p)
-                            else connection.wire.unsupported(event.get("id"))
+                            if (remote !== connection) continue
+                            val key = event.get("id")
+                            val request = Approval(key, method, p) { response ->
+                                check(remote === connection && online && !connection.wire.closed) { "The request connection closed." }
+                                connection.wire.answer(key, response)
+                            }
+                            if (!inbox.receive(request)) connection.wire.unsupported(key)
                             continue
                         }
                         val id = p.str("threadId", p.optJSONObject("thread")?.str("id").orEmpty())
@@ -324,7 +364,7 @@ class SessionState(
                             "thread/name/updated" -> index[id]?.let {
                                 remember(ThreadRow.from(Json(it.raw.toString()).put("name", p.str("threadName", p.str("name")))))
                             }
-                            "serverRequest/resolved" -> approvals = approvals.filterNot { it.id.toString() == p.str("requestId") }
+                            "serverRequest/resolved" -> inbox.resolve(p.opt("requestId"), id)
                         }
                         chats[id]?.event(method, p)
                     } catch (e: CancellationException) { throw e }
@@ -346,7 +386,7 @@ class SessionState(
         online = false
         timer?.cancel()
         forward = null
-        approvals = emptyList()
+        inbox.clear()
         rejoin = chat?.takeIf { it.joined && !it.leaving }
         chats.values.forEach { it.joined = false; it.active = "" }
         app.cancelTransfer()
@@ -417,7 +457,7 @@ class SessionState(
                         return@launch
                     } catch (e: HostCheck) {
                         identityChanged = true
-                        connectionStatus = "SSH host key changed. Verify it in Hosts."
+                        connectionStatus = "SSH host key changed. Verify it in Manage remotes."
                         return@launch
                     } catch (e: Exception) {
                         ensureActive()
@@ -524,9 +564,15 @@ class SessionState(
         enter(row, true)
     }
     fun pop() { chat = back.removeLastOrNull() }
+    var creating by mutableStateOf(false)
+        private set
     fun create(cwd: String, projectId: String = "") = job {
-        val result = wire.call("thread/start", obj("cwd" to cwd.ifBlank { null }, "projectId" to projectId.ifBlank { null }))
-        enter(ThreadRow.from(result.getJSONObject("thread")), joined = result, fresh = true)
+        if (creating) return@job
+        creating = true
+        try {
+            val result = wire.call("thread/start", obj("cwd" to cwd.ifBlank { null }, "projectId" to projectId.ifBlank { null }))
+            enter(ThreadRow.from(result.getJSONObject("thread")), joined = result, fresh = true)
+        } finally { creating = false }
     }
 
     private var browseRequest = 0
@@ -580,7 +626,7 @@ class SessionState(
     }
 
     suspend fun fetch(ref: String, cwd: String, id: String, force: Boolean = false,
-                      maxSize: Long = 512L shl 20): Asset = withContext(Dispatchers.IO) {
+                      maxSize: Long = vault.budget): Asset = withContext(Dispatchers.IO) {
         val key = resolve(ref, cwd)
         if (!force) vault.lookup(key)?.let { return@withContext it }
         mediaLocks[key.hashCode() and 63].withLock {

@@ -102,6 +102,8 @@ class ContractTest {
         val projects = Projects(listOf(Project("one", "Mobile", listOf("/work/app"))))
         assertEquals(setOf("/work/app", "/work/app/src", "/upload", "/home/me/.codex/generated_images"),
             projects.defaultFolders(row, host, "/home/me/.codex"))
+        assertEquals(setOf("/work/app", "/work/app/src", "/custom/.android-uploads", "/custom/generated_images"),
+            projects.defaultFolders(row, host.copy(upload = ""), "/custom"))
         val restricted = host.copy(root = "/only")
         assertTrue(projects.defaultFolders(row, restricted, null).isEmpty())
         Vault(temp.root).saveFolders(host, setOf("/media", "/", "/work/../secret"))
