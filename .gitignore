@@ -1,0 +1,25 @@
+# Android and local development
+.gradle/
+.kotlin/
+.idea/
+*.iml
+**/build/
+local.properties
+*.apk
+*.aab
+
+# Local connection material and captured sessions
+*.jks
+*.keystore
+*.pem
+*.p12
+*.key
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.env
+.env.*
+/captures/
+/private/
+/default-schema/
+/experimental-schema/
