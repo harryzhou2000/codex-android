@@ -80,6 +80,63 @@ class ContractTest {
         }
     }
 
+    @Test fun projectFilesChooseApprovedRoot() {
+        val index = Projects(listOf(
+            Project("one", "Mobile", listOf("/srv/app", "/srv/app/android", "D:\\Work\\Mobile")),
+            Project("two", "Site", listOf("/srv/site"))))
+        fun root(path: String, project: String = "", allowed: String = "/srv") = index.fileRoot(
+            ThreadRow.from(obj("id" to "thread", "cwd" to path, "projectId" to project)), allowed)
+        assertEquals("/srv/app/android", root("/srv/app/android/src"))
+        assertEquals("/srv/site", root("/srv/app/android", "two"))
+        assertEquals("/srv/unmapped", root("/srv/unmapped"))
+        assertEquals("/D:/work/Mobile", root("d:/WORK/mobile/src", "one", "/D:/work"))
+        assertEquals("/srv/app/android", root("/srv/app/android/src", "one", "/srv/app/android"))
+        assertNull(root("/srv2/app"))
+        assertNull(root("/srv/../secret"))
+    }
+
+    @Test fun actionGroupsAreLazyAndRespectTurnAndMessageBoundaries() {
+        fun row(i: Int, turn: String = "t", role: String = "command") = Message("$i", role, emptyList(), turn)
+        val actions = (1..100).map { row(it) }
+        val rows = listOf(row(0, "earlier")) + actions + row(101, role = "assistant") + row(102)
+        val folded = rows.timeline(emptySet())
+        assertEquals(4, folded.size)
+        assertEquals(100, folded[2].group!!.size)
+        assertEquals(104, rows.timeline(setOf("t/40")).size)
+        assertEquals(folded[2].key, actions.takeLast(4).timeline(emptySet()).single().key)
+        assertEquals(2, actions.take(2).timeline(emptySet()).size)
+    }
+
+    @Test fun draftsSurviveRestartAndProtectFilesUntilCleared() {
+        val first = Vault(temp.root, 8)
+        val asset = first.document("picture", "pic.jpg")
+        first.updateDraft("one", Draft("notes", listOf(asset)))
+        first.flushDrafts()
+        val next = Vault(temp.root, 8)
+        assertEquals(Draft("notes", listOf(asset)), next.draft("one"))
+        assertEquals(Draft(), next.draft("two"))
+        assertTrue(runCatching { next.document("test", "another") }.isFailure)
+        next.updateDraft("one", Draft())
+        next.flushDrafts()
+        next.document("test", "another")
+        assertEquals(Draft(), Vault(temp.root).draft("one"))
+    }
+
+    @Test fun documentUploadsKeepSafeNamesAndUniqueVersions() {
+        val a = Asset("a", "Index.html", "text/html", 1)
+        val b = Asset("b", "photo.png", "image/png", 1)
+        assertNull(listOf(b).documentFolder())
+        assertEquals(listOf(a,b).documentFolder(), listOf(b,a).documentFolder())
+        assertNotEquals(listOf(a,b).documentFolder(), listOf(a,b.copy(digest = "c")).documentFolder())
+        for (name in listOf("index.html", "../other", "con.txt", "x\\y"))
+            assertTrue(runCatching { listOf(a, b.copy(name = name)).documentFolder() }.isFailure)
+        val doc = Reader.page("""<img src="file:///D:/work/test.png"><img src="file://example.com/test.jpg">""", false)
+        assertEquals(listOf("/D:/work/test.png"),doc.refs.values.toList())
+        assertTrue(Reader.blocks("http://localhost:2017/").filterIsInstance<Block.Rich>().any {
+            it.html.contains("href=\"http://localhost:2017/\"")
+        })
+    }
+
     @Test fun toolDetails() {
         val parser = HistoryParser(Vault(temp.root))
         val changes = JSONArray().put(obj("path" to "app/main.kt", "diff" to "-old\n+new", "kind" to obj("type" to "update")))

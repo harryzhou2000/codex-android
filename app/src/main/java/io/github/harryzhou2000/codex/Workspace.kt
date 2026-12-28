@@ -14,7 +14,10 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import java.io.File
 
-private suspend fun Wire.readAccount() =
+private fun Host.cacheScope(home: String, owner: RemoteAccount) =
+    listOf(user, address, port, fingerprint, home, owner.scope).joinToString("\u0000").digest()
+
+internal suspend fun Wire.readAccount() =
     RemoteAccount.from(call("account/read", obj("refreshToken" to false)))
 
 class Workspace(app: Application) : AndroidViewModel(app) {
@@ -98,11 +101,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 val profile = host.id.digest()
                 val owner = if (result != null) remote!!.wire.readAccount() else null
                 val scope = if (result != null) {
-                    listOf(host.user, host.address, host.port, host.fingerprint, result.str("codexHome"), owner?.scope).joinToString("\u0000").digest()
+                    host.cacheScope(result.str("codexHome"), checkNotNull(owner))
                         .also { prefs.edit().putString(profile, it).apply() }
                 } else prefs.getString(profile, "offline")!!
                 val vault = withContext(Dispatchers.IO) { Vault(storage.resolve(profile).resolve(scope)) }
-                val opened = SessionState(this@Workspace, host, remote, vault, result?.str("platformOs").orEmpty(), owner)
+                val opened = SessionState(this@Workspace, host, remote, vault, result?.str("platformOs").orEmpty(), owner, result?.str("codexHome"))
                 session = opened
                 if (!offline) persist(host)
                 opened.load()
@@ -166,15 +169,31 @@ data class Opened(val asset: Asset, val origin: String, val revision: Long = 0)
 data class Approval(val id: Any, val method: String, val params: Json)
 
 class SessionState(
-    val app: Workspace, val host: Host, val remote: Remote?, val vault: Vault, val os: String,
-    initialAccount: RemoteAccount? = null
+    val app: Workspace, val host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
+    initialAccount: RemoteAccount? = null, initialHome: String? = null
 ) {
+    var remote by mutableStateOf(initialRemote)
+        private set
+    private val expectedScope = if (initialAccount != null && initialHome != null)
+        host.cacheScope(initialHome, initialAccount) else null
+    var connectionStatus by mutableStateOf("")
+        private set
+    var reconnecting by mutableStateOf(false)
+        private set
+    var needsPassphrase by mutableStateOf(false)
+        private set
+    var identityChanged by mutableStateOf(false)
+        private set
+    private var suspended = false
+    private var retry: Job? = null
+    private var listener: Job? = null
+    private var rejoin: Chat? = null
     var account by mutableStateOf(initialAccount)
         private set
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var online by mutableStateOf(remote != null)
     val demo = host.id == "demo"
-    val experimental = remote?.experimental == true
+    val experimental get() = remote?.experimental == true
     val wire get() = checkNotNull(remote?.wire?.takeIf { online }) { "Offline" }
     var rows by mutableStateOf(listOf<ThreadRow>())
     var projects by mutableStateOf(Projects())
@@ -209,8 +228,14 @@ class SessionState(
     private val mediaLocks = Array(64) { Mutex() }
 
     fun job(action: suspend CoroutineScope.() -> Unit) = scope.launch {
-        try { action() } catch (e: TimeoutCancellationException) { app.notice = "Request timed out. Check the thread before retrying." }
-        catch (e: CancellationException) { throw e } catch (e: Exception) { app.notice = e.display() }
+        val source = remote
+        try { action() }
+        catch (e: TimeoutCancellationException) { app.notice = "Request timed out. Check the thread before retrying." }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            // A single lost transport may fail several pending reads. The connection banner covers those.
+            if (source === remote && source?.wire?.closed != true) app.notice = e.display()
+        }
     }
     fun load() {
         job {
@@ -224,16 +249,20 @@ class SessionState(
             refresh()
             loadProjects()
         }
-        if (remote != null) job {
+        remote?.let(::listen)
+    }
+
+    private fun listen(connection: Remote) {
+        listener = job {
             try {
-                for (event in remote.wire.events) {
+                for (event in connection.wire.events) {
                     try {
                         val method = event.str("method")
                         val p = event.optJSONObject("params") ?: continue
                         if (event.has("id")) {
                             if (method in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput"))
                                 approvals = approvals + Approval(event.get("id"), method, p)
-                            else remote.wire.unsupported(event.get("id"))
+                            else connection.wire.unsupported(event.get("id"))
                             continue
                         }
                         val id = p.str("threadId", p.optJSONObject("thread")?.str("id").orEmpty())
@@ -243,7 +272,7 @@ class SessionState(
                                 remember(ThreadRow.from(Json(it.raw.toString()).put("projectId", p.opt("projectId"))))
                             }
                             "account/updated" -> if (account != null) {
-                                val next = remote.wire.readAccount()
+                                val next = connection.wire.readAccount()
                                 if (next.scope != account?.scope) {
                                     app.disconnect()
                                     app.notice = "Host account changed. Reconnect to open its separate local history."
@@ -264,14 +293,124 @@ class SessionState(
                     catch (e: Exception) { app.notice = e.display() }
                 }
             } finally {
-                online = false
-                forward = null
-                approvals = emptyList()
-                chats.values.forEach { it.joined = false; it.active = "" }
-                if (isActive) app.notice = "Connection closed. Cached history is available."
-                withContext(NonCancellable + Dispatchers.IO) { remote.close() }
+                if (remote === connection) {
+                    dropConnection()
+                    if (isActive && !suspended) reconnect()
+                }
             }
         }
+    }
+
+    private fun dropConnection() {
+        val old = remote ?: return
+        remote = null
+        online = false
+        timer?.cancel()
+        forward = null
+        approvals = emptyList()
+        rejoin = chat?.takeIf { it.joined && !it.leaving }
+        chats.values.forEach { it.joined = false; it.active = "" }
+        app.cancelTransfer()
+        Thread { runCatching { old.close() } }.start()
+    }
+
+    fun screenOff() {
+        if (expectedScope == null) return
+        suspended = true
+        flushDrafts()
+        retry?.cancel()
+        dropConnection()
+        listener?.cancel()
+    }
+
+    fun unlocked() {
+        if (!suspended) return
+        suspended = false
+        if (!needsPassphrase && !identityChanged) reconnect(immediate = true)
+    }
+
+    fun reconnect(password: ByteArray = byteArrayOf(), immediate: Boolean = false) {
+        if (expectedScope == null || online || suspended || identityChanged || !scope.isActive) {
+            password.fill(0)
+            return
+        }
+        retry?.cancel()
+        reconnecting = true
+        needsPassphrase = false
+        retry = scope.launch {
+            try {
+                for ((index, wait) in listOf(if (immediate) 0L else 750L, 2000L, 5000L, 10000L).withIndex()) {
+                    connectionStatus = "Reconnecting · ${index + 1}/4"
+                    delay(wait)
+                    var unlocking = false
+                    val candidate = Remote(host) {
+                        unlocking = host.imported
+                        app.keys.attach(it, host, password)
+                        unlocking = false
+                    }
+                    var installed = false
+                    try {
+                        val result = withContext(Dispatchers.IO) { candidate.connect() }
+                        val owner = candidate.wire.readAccount()
+                        check(!candidate.wire.closed) { "Connection closed during sign-in" }
+                        ensureActive()
+                        if (expectedScope != host.cacheScope(result.str("codexHome"), owner)) {
+                            identityChanged = true
+                            connectionStatus = "Host account or Codex home changed. Reopen the host."
+                            return@launch
+                        }
+                        remote = candidate
+                        installed = true
+                        account = owner
+                        queueEnabled = experimental
+                        online = true
+                        connectionStatus = ""
+                        reconnecting = false
+                        refresh()
+                        loadProjects()
+                        val current = chat
+                        val resume = rejoin
+                        rejoin = null
+                        if (current != null && current === resume && !current.row.restricted && !current.locked)
+                            current.join()
+                        else current?.refresh()
+                        listen(candidate)
+                        return@launch
+                    } catch (e: HostCheck) {
+                        identityChanged = true
+                        connectionStatus = "SSH host key changed. Verify it in Hosts."
+                        return@launch
+                    } catch (e: Exception) {
+                        ensureActive()
+                        if (installed) throw e
+                        if (unlocking) {
+                            needsPassphrase = true
+                            connectionStatus = "Reconnect with imported key"
+                            return@launch
+                        }
+                        if (index == 3) connectionStatus = "Offline · ${e.display()}"
+                    } finally {
+                        if (!installed) withContext(NonCancellable + Dispatchers.IO) { candidate.close() }
+                    }
+                }
+            } finally {
+                password.fill(0)
+                if (isActive) reconnecting = false
+            }
+        }
+    }
+
+    private var draftSave: Job? = null
+    fun saveDraft(id: String, draft: Draft) {
+        vault.updateDraft(id, draft)
+        draftSave?.cancel()
+        draftSave = job {
+            if (draft.text.isNotBlank() && draft.files.isEmpty()) delay(120)
+            withContext(Dispatchers.IO) { vault.flushDrafts() }
+        }
+    }
+    fun flushDrafts() {
+        try { vault.flushDrafts() } catch (e: Exception) { app.notice = "Draft save failed. ${e.display()}" }
     }
 
     fun remember(row: ThreadRow) {
@@ -351,20 +490,25 @@ class SessionState(
         enter(ThreadRow.from(result.getJSONObject("thread")), joined = result, fresh = true)
     }
 
+    private var browseRequest = 0
     fun browse(directory: String) = job {
+        val connection = checkNotNull(remote)
+        val serial = ++browseRequest
         val path = RemotePath.absolute(directory)
         folder = path
         entries = emptyList()
         directoryBusy = true
         try {
-            val data = withContext(Dispatchers.IO) { checkNotNull(remote).list(path) }
-            if (folder == path) entries = data
-        } finally { if (folder == path) directoryBusy = false }
+            val data = withContext(Dispatchers.IO) { connection.list(path) }
+            if (serial == browseRequest && remote === connection) entries = data
+        } finally { if (serial == browseRequest) directoryBusy = false }
     }
     fun relay(link: String) = job {
         val target = LocalUrl.parse(link)
         stopRelay()
-        val port = withContext(Dispatchers.IO) { checkNotNull(remote).forward(target) }
+        val source = checkNotNull(remote)
+        val port = withContext(Dispatchers.IO) { source.forward(target) }
+        if (source !== remote) return@job
         forward = target to port
         timer = job { delay(10 * 60 * 1000L); stopRelay() }
     }
@@ -372,12 +516,14 @@ class SessionState(
         timer?.cancel()
         val port = forward?.second ?: return
         forward = null
-        job { withContext(Dispatchers.IO) { remote?.stopForward(port) } }
+        val source = remote
+        job { withContext(Dispatchers.IO) { source?.stopForward(port) } }
     }
     fun close() {
+        flushDrafts()
+        suspended = true
+        dropConnection()
         scope.cancel()
-        online = false
-        remote?.let { r -> Thread { runCatching { r.close() } }.start() }
     }
     fun show(asset: Asset, origin: String = "", refresh: Boolean = false) {
         app.viewer = Opened(asset, origin, if (refresh) System.nanoTime() else 0)

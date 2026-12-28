@@ -92,7 +92,9 @@ object Reader {
         doc.select("[src], [poster], a[href]").forEach { el ->
             for (attr in listOf("src", "poster", "href")) {
                 if (!el.hasAttr(attr)) continue
-                val ref = el.attr(attr)
+                val rawRef = el.attr(attr)
+                // A file URL is interpreted only as a host path, never as Android file access.
+                val ref = if (rawRef.startsWith("file:///", true)) rawRef.drop(7) else rawRef
                 if (attr == "href" && ref.startsWith("#")) continue
                 if (ref.isBlank() || refs.size >= 80 || ref.length > 4096 || ref.contains("://") ||
                     ref.startsWith("//") || ref.startsWith("data:") || ref.startsWith("javascript:", true)) {

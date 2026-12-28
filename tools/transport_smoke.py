@@ -18,6 +18,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--serial", required=True)
 parser.add_argument("--codex", required=True, help="Absolute path of the native Codex executable")
 parser.add_argument("--sandbox", action="store_true", help="Use an isolated app server and run write tests")
+parser.add_argument("--media", action="store_true", help="Send selected emulator fixtures in the Windows sandbox")
+parser.add_argument("--local-page", type=int, help="Also GET this test HTTP port on host loopback via SSH")
 parser.add_argument("--preview", action="store_true", help="Exercise the minified APK in the disposable Windows sandbox")
 parser.add_argument("--wsl", action="store_true", help="Run the isolated daemon in Ubuntu WSL with a Linux --codex binary")
 args = parser.parse_args()
@@ -40,7 +42,7 @@ def test(method, **kwargs):
         raise RuntimeError(method)
 
 
-def preview(tunnel, pin):
+def preview(tunnel, pin, prefix):
     """Run only on a disposable emulator with matching debug and preview signing keys."""
     def find(label, click=False):
         for _ in range(5):
@@ -57,7 +59,7 @@ def preview(tunnel, pin):
             time.sleep(0.5)
         raise AssertionError(label)
 
-    params = dict(sshPort=tunnel, pin=pin, preview=1)
+    params = dict(sshPort=tunnel, pin=pin, preview=1, mediaRoot=prefix)
     apk = Path("app/build/outputs/apk")
     test("previewHost", **params)
     try:
@@ -74,6 +76,13 @@ def preview(tunnel, pin):
         find("editor", True)
         adb("shell", "input", "text", "Hello")
         find("Send message", True)
+        find("Fixture reply")
+        find("Thread menu", True)
+        find("Files", True)
+        find("editor", True)
+        adb("shell", "input", "text", "project-marker")
+        find("project-marker.md")
+        find("Exit files", True)
         find("Fixture reply")
     finally:
         adb("shell", "am", "force-stop", app)
@@ -115,6 +124,10 @@ async def proxy(process, options):
 
 
 async def main():
+    if args.media and (not args.sandbox or args.wsl or args.preview or os.name != "nt"):
+        raise ValueError("--media requires a Windows sandbox")
+    if args.local_page and (not args.media or not 1 <= args.local_page <= 65535):
+        raise ValueError("--local-page requires --media and a valid port")
     if args.preview and (not args.sandbox or args.wsl):
         raise ValueError("--preview requires --sandbox and a disposable local emulator")
     test("provision", smoke=1)
@@ -137,23 +150,38 @@ async def main():
                 return username == "test" and key == public
 
             def connection_requested(self, dest_host, dest_port, *_):
-                return dest_host == "127.0.0.1" and dest_port == port
+                return dest_host == "127.0.0.1" and dest_port in (port, args.local_page)
 
         tools = Path(__file__).resolve().parents[1] / ".toolchain"
         with tempfile.TemporaryDirectory(dir=tools) as root, (
             disposable(args.codex, root) if args.sandbox and not args.wsl else nullcontext([])
         ) as options:
             os.mkdir(os.path.join(root, "files"))
+            # Native localImage paths must match the SFTP paths within the disposable chroot.
+            prefix = ("/" + Path(root).resolve().as_posix()).encode() if args.media or args.preview else b""
+
+            class Files(asyncssh.SFTPServer):
+                def map_path(self, path):
+                    if prefix and (path == prefix or path.startswith(prefix + b"/")):
+                        path = path[len(prefix):] or b"/"
+                    return super().map_path(path)
+
+                def reverse_map_path(self, path):
+                    return prefix + super().reverse_map_path(path)
+
             async with await asyncssh.create_server(Server, "127.0.0.1", 0,
                     server_host_keys=[server], encoding=None, process_factory=lambda p: proxy(p, options),
-                    sftp_factory=lambda c: asyncssh.SFTPServer(c, chroot=root)) as ssh:
+                    sftp_factory=lambda c: Files(c, chroot=root)) as ssh:
                 tunnel = adb("reverse", "tcp:0", f"tcp:{ssh.get_port()}").strip()
                 try:
                     if args.preview:
-                        await asyncio.to_thread(preview, tunnel, server.get_fingerprint())
+                        (Path(root) / "isolated" / "project-marker.md").write_text("# Project files")
+                        await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), prefix.decode())
                         return
                     await asyncio.to_thread(test, "exercise", sshPort=tunnel, echoPort=port,
-                                            pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl))
+                                            pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl),
+                                            mediaRoot=prefix.decode() + "/files", pagePort=args.local_page or 0,
+                                            media=int(args.media))
                     if args.wsl:
                         await asyncio.sleep(2)
                 finally:

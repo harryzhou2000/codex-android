@@ -69,14 +69,17 @@ class Wire(input: InputStream, output: OutputStream) : Rpc, Closeable {
         setSocket(DuplexSocket(input, output))
         connectionLostTimeout = 45
     }
+    @Volatile var closed = false
+        private set
     private fun stopWaiting() {
+        closed = true
         waiting.values.forEach { it.completeExceptionally(IllegalStateException(reason)) }
         events.close()
     }
     suspend fun initialize(experimental: Boolean = true): Json {
         check(client.connectBlocking(15, TimeUnit.SECONDS)) { "Check codex app-server proxy. $reason" }
         val result = call("initialize", obj(
-            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.0"),
+            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.1"),
             "capabilities" to obj("experimentalApi" to experimental, "requestAttestation" to false)
         ))
         client.send(obj("method" to "initialized").toString())
@@ -87,6 +90,7 @@ class Wire(input: InputStream, output: OutputStream) : Rpc, Closeable {
         val response = CompletableDeferred<Json>()
         waiting[id] = response
         try {
+            check(!closed) { reason }
             client.send(obj("id" to id, "method" to method, "params" to params).toString())
             return withTimeout(40_000) { response.await() }
         } finally { waiting.remove(id) }

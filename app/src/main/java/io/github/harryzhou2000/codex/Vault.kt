@@ -36,10 +36,41 @@ fun mediaType(name: String, hint: String = ""): String =
         else -> hint.substringBefore(';').ifBlank { "application/octet-stream" }
     }
 
+data class Draft(val text: String = "", val files: List<Asset> = emptyList())
+
 /** Store a private, profile-specific index separately from immutable file bytes. */
 class Vault(private val root: File, private val budget: Long = 512L shl 20) {
     private val blobs = File(root, "content").apply { mkdirs() }
     private val index = File(root, "index").apply { mkdirs() }
+    private val draftFile = File(root, "drafts")
+    private val drafts = if (draftFile.isFile) Json(draftFile.readText()) else Json()
+    private val draftLock = Any()
+    private val writer = Any()
+    private var dirty = false
+    fun draft(thread: String): Draft = synchronized(draftLock) {
+        val saved = drafts.optJSONObject(thread) ?: return@synchronized Draft()
+        Draft(saved.str("text"), saved.entries("files").map(Asset::from))
+    }
+    fun updateDraft(thread: String, value: Draft) = synchronized(draftLock) {
+        if (value.text.isEmpty() && value.files.isEmpty()) drafts.remove(thread)
+        else drafts.put(thread, obj("text" to value.text, "files" to JSONArray(value.files.map(Asset::json))))
+        dirty = true
+    }
+
+    // Serialize writes so background saves can never overwrite a newer lifecycle flush.
+    fun flushDrafts() = synchronized(writer) {
+        val text = synchronized(draftLock) {
+            if (!dirty) return
+            dirty = false
+            drafts.toString()
+        }
+        try { atomicText(draftFile, text) }
+        catch (e: Exception) {
+            synchronized(draftLock) { dirty = true }
+            throw e
+        }
+    }
+
     private val leases = mutableMapOf<String, Int>()
     private val pinFile = File(root, "pins")
     private val pins = if (pinFile.exists()) pinFile.readLines().toMutableSet() else mutableSetOf()
@@ -76,6 +107,9 @@ class Vault(private val root: File, private val budget: Long = 512L shl 20) {
 
     @Synchronized private fun evict(needed: Long) {
         val protected = saved.keys().asSequence().flatMap { saved.getJSONArray(it).strings() }.toHashSet()
+        synchronized(draftLock) {
+            for (thread in drafts.keys()) drafts.getJSONObject(thread).entries("files").forEach { protected.add(it.str("digest")) }
+        }
         val files = blobs.listFiles().orEmpty().filter { hashRegex.matches(it.name) }
         var used = files.sumOf { it.length() }
         for (file in files.sortedBy { it.lastModified() }) {

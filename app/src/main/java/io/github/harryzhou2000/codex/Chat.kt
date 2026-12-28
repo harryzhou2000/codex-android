@@ -15,8 +15,23 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     var sending by mutableStateOf(false)
     var cursor by mutableStateOf("")
     var active by mutableStateOf("")
-    var draft by mutableStateOf("")
-    var files by mutableStateOf(listOf<Asset>())
+    var stoppedTurn by mutableStateOf<Json?>(null)
+        private set
+    private var turnVersion = 0
+    private var composer by mutableStateOf(state.vault.draft(id))
+    init { composer.files.forEach(state.vault::hold) }
+    var draft: String
+        get() = composer.text
+        set(value) { updateComposer(composer.copy(text = value)) }
+    var files: List<Asset>
+        get() = composer.files
+        set(value) { updateComposer(composer.copy(files = value)) }
+
+    private fun updateComposer(value: Draft) {
+        if (composer == value) return
+        composer = value
+        state.saveDraft(id, value)
+    }
     var queue by mutableStateOf(listOf<Json>())
     var goal by mutableStateOf<Json?>(null)
     var goalError by mutableStateOf("")
@@ -39,6 +54,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     var rerouted by mutableStateOf("")
     var relations by mutableStateOf(listOf<ThreadRow>())
     var relationNote by mutableStateOf("")
+    var expandedActions by mutableStateOf(emptySet<String>())
     var firstVisible = 0
     var firstOffset = 0
     private var saved: Job? = null
@@ -89,15 +105,46 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         history(false)
         state.job {
             state.remember(ThreadRow.from(request("thread/read").getJSONObject("thread")))
-            if (row.active) identifyTurn()
+            identifyTurn()
         }
         loadGoal()
         loadQueue()
     }
 
+    private suspend fun latestTurn() = request("thread/turns/list",
+        obj("limit" to 1, "sortDirection" to "desc", "itemsView" to "notLoaded")).entries().firstOrNull()
+
+    private fun updateTurn(turn: Json?) {
+        turnVersion++
+        active = turn?.takeIf { it.str("status") == "inProgress" }?.str("id").orEmpty()
+        stoppedTurn = turn?.takeIf { it.str("status") in setOf("interrupted", "failed") }
+    }
+
     private suspend fun identifyTurn() {
-        val latest = request("thread/turns/list", obj("limit" to 2, "sortDirection" to "desc", "itemsView" to "notLoaded"))
-        active = latest.entries().firstOrNull { it.str("status") == "inProgress" }?.str("id").orEmpty()
+        val version = turnVersion
+        val latest = latestTurn()
+        if (version == turnVersion) updateTurn(latest)
+    }
+
+    // A continuation is a new, user-requested turn. It must never consume the current draft.
+    val continuation = "Continue from where you stopped. Check the current state before repeating any work."
+    fun resumeWork(expected: String) = mutate {
+        val version = turnVersion
+        val connection = state.remote
+        val latest = latestTurn()
+        check(version == turnVersion && latest?.str("id") == expected &&
+            latest.str("status") in setOf("interrupted", "failed") && active.isBlank() &&
+            stoppedTurn?.str("id") == expected && writable && state.chat === this@Chat &&
+            state.remote === connection) { "The turn changed. Refresh before resuming." }
+        val args = obj("clientUserMessageId" to UUID.randomUUID().toString(),
+            "input" to JSONArray().put(textPart(continuation)))
+        val result = try { request("turn/start", args) }
+        catch (e: RpcError) { throw e }
+        catch (e: Exception) {
+            state.app.notice = "Resume delivery unknown. Check history before retrying."
+            return@mutate
+        }
+        if (version == turnVersion) updateTurn(result.getJSONObject("turn"))
     }
 
     private var turnPages = false
@@ -175,12 +222,18 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         if (joined) return@mutate
         val result = request("thread/resume", obj("excludeTurns" to true))
         accept(result)
+        if (!row.active) state.job { identifyTurn() }
         history(false)
     }
+    var leaving = false
+        private set
     fun detach() = mutate(false) {
-        request("thread/unsubscribe")
-        joined = false
-        active = ""
+        leaving = true
+        try {
+            request("thread/unsubscribe")
+            joined = false
+            active = ""
+        } finally { leaving = false }
     }
     private fun mutate(needsJoin: Boolean = true, operation: suspend () -> Unit) = state.job {
         check(!inMutation && !sending) { "Wait for the previous change" }
@@ -331,12 +384,20 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     fun submit(mode: String) {
         if (!writable || sending || inMutation || (draft.isBlank() && files.isEmpty())) return
         val target = active
+        val connection = state.remote
         val text = draft
         val selected = files
+        val bundle = try { selected.documentFolder() } catch (e: IllegalArgumentException) {
+            state.app.notice = e.display()
+            return
+        }
         val client = UUID.randomUUID().toString()
         val caps = capabilities
         val pending = Message(client, "user", listOfNotNull(text.takeIf { it.isNotBlank() }?.let { Part(it) }) +
-            selected.map { Part(asset = it) }, client = client, delivery = if (selected.isEmpty()) "Sending" else "Uploading")
+            selected.map { asset ->
+                val path = bundle?.let { "${if (state.demo) "/example" else state.host.upload.trimEnd('/', '\\')}/$it/${asset.name}" }
+                Part(asset = asset, ref = path.orEmpty())
+            }, client = client, delivery = if (selected.isEmpty()) "Sending" else "Uploading")
         state.app.transfer(if (selected.isEmpty()) "Sending" else "Uploading") {
             var submitted = false
             sending = true
@@ -347,7 +408,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                 if (!state.demo) {
                     selected.forEachIndexed { i, asset ->
                         val path = withContext(Dispatchers.IO) {
-                            checkNotNull(state.remote).upload(asset, state.vault) { sent ->
+                            checkNotNull(connection).upload(asset, state.vault, bundle) { sent ->
                                 ensureActive()
                                 state.app.transfer = "File ${i + 1}/${selected.size} · ${sent * 100 / asset.size.coerceAtLeast(1)}%"
                             }
@@ -356,11 +417,12 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                         if (kind in caps && kind in setOf("image", "audio")) {
                             input.put(obj("type" to if (kind == "image") "localImage" else "localAudio", "path" to path))
                         } else {
-                            val link = path.replace('\\', '/').replace(" ", "%20").replace(")", "%29").replace("(", "%28")
-                            input.put(textPart("\n[$kind file]($link)"))
+                            val link = android.net.Uri.encode(path.replace('\\', '/'), "/:").replace(")", "%29").replace("(", "%28")
+                            val label = asset.name.replace("[", "\\[").replace("]", "\\]")
+                            input.put(textPart("\n[$label]($link)"))
                         }
                     }
-                    check(writable && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
+                    check(writable && state.remote === connection && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
                     val args = obj("clientUserMessageId" to client, "input" to input)
                     val method = when (mode) {
                         "Steer" -> {
@@ -375,18 +437,23 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                         }
                     }
                     submitted = true
+                    val sentVersion = turnVersion
                     val result = request(method, args)
                     if (mode == "Queue") {
                         messages = messages.filterNot { it.id == client }
                         loadQueue()
                     } else {
-                        result.optJSONObject("turn")?.let { active = it.str("id") }
+                        result.optJSONObject("turn")?.let { if (sentVersion == turnVersion) updateTurn(it) }
                         messages = messages.map { if (it.id == client) it.copy(delivery = "") else it }
                     }
-                } else messages = messages.merge(pending.copy(delivery = "Local"))
-                if (draft == text) draft = ""
+                } else {
+                    if (bundle != null) withContext(Dispatchers.IO) {
+                        selected.forEach { state.vault.bind("/example/$bundle/${it.name}", it) }
+                    }
+                    messages = messages.merge(pending.copy(delivery = "Local"))
+                }
+                updateComposer(Draft(if (draft == text) "" else draft, files.drop(selected.size)))
                 selected.forEach(state.vault::release)
-                files = files.drop(selected.size)
             } catch (e: Exception) {
                 val unknown = submitted && e !is RpcError
                 messages = if (unknown) messages.map { if (it.id == client) it.copy(delivery = "Delivery unknown") else it }
@@ -416,11 +483,10 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             "thread/goal/cleared" -> goal = null
             "thread/queue/changed" -> loadQueue()
             "thread/compacted" -> usage = null
-            "turn/started" -> { active = p.getJSONObject("turn").str("id"); rerouted = "" }
+            "turn/started" -> { updateTurn(p.getJSONObject("turn")); rerouted = "" }
             "turn/completed" -> {
                 val result = p.getJSONObject("turn")
-                if (result.str("id") == active) active = ""
-                result.optJSONObject("error")?.let { state.app.notice = it.str("message") }
+                if (active.isBlank() || result.str("id") == active) updateTurn(result)
                 loadQueue()
                 if (goalError.isNotBlank()) loadGoal()
                 if (state.rows.none { it.id == id }) state.refresh()

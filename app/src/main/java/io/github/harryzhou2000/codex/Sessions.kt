@@ -37,6 +37,11 @@ import java.util.Locale
 @Composable fun WorkspaceScreen(state: SessionState) {
     val chat = state.chat
     var files by remember { mutableStateOf(false) }
+    var fileProject by remember { mutableStateOf<ThreadRow?>(null) }
+    fun openFiles(row: ThreadRow?) {
+        fileProject = row
+        files = true
+    }
     var options by remember { mutableStateOf(false) }
     var create by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -45,6 +50,22 @@ import java.util.Locale
         chat != null -> state.pop()
         else -> state.app.disconnect()
     } }
+    if (!state.online && state.connectionStatus.isNotBlank()) {
+        var unlock by remember { mutableStateOf(false) }
+        Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 16.dp, vertical = 5.dp)) {
+            if (state.reconnecting) CircularProgressIndicator(Modifier.padding(end = 10.dp).size(16.dp), strokeWidth = 2.dp)
+            Text(state.connectionStatus, Modifier.weight(1f), fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (state.identityChanged) TextButton(state.app::disconnect) { Text("Hosts") }
+            else if (!state.reconnecting) TextButton({
+                if (state.needsPassphrase) unlock = true else state.reconnect(immediate = true)
+            }) { Text("Reconnect") }
+        }
+        if (unlock) Panel("Unlock imported key", { unlock = false }) {
+            var secret by remember { mutableStateOf("") }
+            Field(secret, "Passphrase", secret = true) { secret = it }
+            Button({ state.reconnect(secret.toByteArray(), immediate = true); unlock = false }) { Text("Reconnect") }
+        }
+    }
     state.forward?.let { (target, port) ->
         val link = target.forwarded(port)
         Line(Modifier.background(colors.primaryContainer).padding(start = 16.dp)) {
@@ -54,9 +75,9 @@ import java.util.Locale
             Glyph(IconSet.Close, "Stop forwarding") { state.stopRelay() }
         }
     }
-    if (files) Explorer(state) { files = false }
+    if (files) Explorer(state, fileProject) { files = false }
     else if (chat != null) key(chat.id) {
-        Conversation(chat, { state.pop() }, { files = true }, { options = true })
+        Conversation(chat, { state.pop() }, { openFiles(chat.row) }, { options = true })
     } else {
         Column(Modifier.fillMaxSize()) {
             Line(Modifier.padding(horizontal = 8.dp)) {
@@ -88,7 +109,7 @@ import java.util.Locale
                     if (state.online) {
                         Action("Archived", state.archived) { state.archived = !state.archived; state.refresh() }
                         if (state.experimental) Action("Full text", state.contentSearch) { state.contentSearch = !state.contentSearch; state.refresh() }
-                        Action("Files") { files = true }
+                        Action("Files") { openFiles(null) }
                     }
                 }
             }
@@ -114,6 +135,7 @@ import java.util.Locale
                             Text(project, Modifier.weight(1f).padding(horizontal = 5.dp), color = colors.onSurfaceVariant, fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Sub(rows.size.toString())
+                            if (state.online) TextButton({ openFiles(rows.first()) }) { Text("Files") }
                         }
                     }
                     if (collapsed[id] != true) items(rows, key = { it.id }) { row ->
@@ -226,35 +248,49 @@ fun Long.pretty() = when {
     else -> "$this B"
 }
 
-@Composable fun Explorer(state: SessionState, close: () -> Unit) {
-    val root = runCatching { RemotePath.absolute(state.host.root) }.getOrNull()
+@Composable fun Explorer(state: SessionState, project: ThreadRow?, close: () -> Unit) {
+    val allowed = runCatching { RemotePath.absolute(state.host.root) }.getOrNull()?.takeUnless { it == "/" }
+    val root = if (project != null && allowed != null) state.projects.fileRoot(project, allowed) else allowed
+    var current by remember(root) { mutableStateOf(root.orEmpty()) }
+    fun navigate(path: String) {
+        if (root != null && RemotePath.within(root, path)) {
+            current = path
+            if (state.online) state.browse(path)
+        }
+    }
     var query by remember(state.folder) { mutableStateOf("") }
     fun up() {
-        if (state.folder == root || state.folder.isBlank()) close()
-        else state.browse(state.folder.substringBeforeLast('/'))
+        if (current == root || current.isBlank()) close()
+        else navigate(current.substringBeforeLast('/'))
     }
     BackHandler { up() }
-    LaunchedEffect(Unit) { if (root != null) state.browse(state.folder.ifBlank { root }) }
+    LaunchedEffect(root, state.online) { navigate(current) }
     Column(Modifier.fillMaxSize()) {
         Line(Modifier.padding(horizontal = 6.dp)) {
             Glyph(IconSet.ArrowBack, "Up") { up() }
-            Column(Modifier.weight(1f)) { Title("Files"); Sub(state.host.display) }
-            if (root != null) Glyph(IconSet.Refresh, "Reload directory") { state.browse(state.folder) }
+            Column(Modifier.weight(1f)) {
+                Title(project?.let(state::project) ?: "Files")
+                Sub(state.host.display)
+            }
+            if (root != null && current != root) Action("Root") { navigate(root) }
+            if (root != null) Glyph(IconSet.Refresh, "Reload directory", state.online) { navigate(current) }
             Glyph(IconSet.Close, "Exit files", onClick = close)
         }
         if (root == null) {
-            Sub("Set an absolute readable directory in the host profile to browse via SFTP.", Modifier.padding(20.dp))
+            Sub(if (allowed == null) "Set an absolute readable directory in the host profile to browse via SFTP."
+                else "Project outside the readable directory. Check the host profile for ${project?.cwd}.", Modifier.padding(20.dp))
             return
         }
         Column(Modifier.padding(16.dp)) {
-            Sub(state.folder, Modifier.padding(bottom = 12.dp))
+            Sub(RemotePath.native(current), Modifier.padding(bottom = 12.dp))
             Search(query, "Filter this directory") { query = it }
         }
+        if (state.folder != current) return
         if (state.directoryBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(Modifier.fillMaxSize()) {
             items(state.entries.filter { it.path.cleanName().contains(query, true) }, key = { it.path }) { file ->
                 Line(Modifier.clickable {
-                    if (file.folder) state.browse(file.path) else state.link(file.path, root, force = true)
+                    if (file.folder) navigate(file.path) else state.link(file.path, root, force = state.online)
                 }.padding(horizontal = 18.dp, vertical = 12.dp)) {
                     Icon(if (file.folder) IconSet.KeyboardArrowRight else IconSet.List, null,
                         Modifier.size(20.dp), if (file.folder) colors.primary else colors.onSurfaceVariant)

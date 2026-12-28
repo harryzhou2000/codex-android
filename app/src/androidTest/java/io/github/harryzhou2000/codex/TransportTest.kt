@@ -25,7 +25,7 @@ class TransportTest {
         assumeTrue(args.getString("preview") == "1")
         check(android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.MODEL.contains("sdk", true))
         val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test",
-            args.getString("pin")!!, "/files", "/files")
+            args.getString("pin")!!, args.getString("mediaRoot")!!, "/files")
         val prefs = context.getSharedPreferences("workspace", android.content.Context.MODE_PRIVATE)
         val original = JSONArray(prefs.getString("hosts", "[]"))
         val updated = JSONArray(original.objects().filterNot { it.str("id") == id })
@@ -42,7 +42,8 @@ class TransportTest {
     @Test fun exercise() {
         val pin = args.getString("pin")
         assumeTrue(!pin.isNullOrBlank())
-        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, "/files", "/files")
+        val folder = args.getString("mediaRoot") ?: "/files"
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, folder, folder)
         val keys = Keys(context)
         fun remote(h: Host) = Remote(h) { keys.attach(it, h, byteArrayOf()) }
         try {
@@ -58,7 +59,7 @@ class TransportTest {
                     val path = ssh.upload(doc, vault) {}
                     assertEquals(path, ssh.upload(doc, vault) {})
                     assertEquals(doc.digest, ssh.fetch(path, vault).digest)
-                    assertTrue(ssh.list("/files").any { it.path == path })
+                    assertTrue(ssh.list(folder).any { RemotePath.native(it.path) == path })
                     val target = LocalUrl.parse("http://127.0.0.1:${args.getString("echoPort")}/path")
                     val port = ssh.forward(target)
                     Socket("127.0.0.1", port).use {
@@ -77,7 +78,7 @@ class TransportTest {
                                 writes(ssh.wire, peer.wire)
                             }
                         } else writes(ssh.wire)
-                        appFlow(ssh, thread, vault, server.str("platformOs"))
+                        appFlow(ssh, thread, vault, server)
                     }
                 }
             }
@@ -135,13 +136,15 @@ class TransportTest {
         return id
     }
 
-    private suspend fun appFlow(ssh: Remote, thread: String, vault: Vault, platform: String) {
+    private suspend fun appFlow(ssh: Remote, thread: String, vault: Vault, server: Json) {
+        val account = ssh.wire.readAccount()
+        val platform = server.str("platformOs")
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var session: SessionState
             lateinit var chat: Chat
             scenario.onActivity { activity ->
                 val app = ViewModelProvider(activity)[Workspace::class.java]
-                session = SessionState(app, ssh.host, ssh, vault, platform)
+                session = SessionState(app, ssh.host, ssh, vault, platform, account, server.str("codexHome"))
                 app.session = session
                 session.load()
                 session.enterId(thread)
@@ -160,7 +163,7 @@ class TransportTest {
             scenario.onActivity { chat.join() }
             waitFor { chat.joined && chat.models.isNotEmpty() && !chat.loading && chat.instantInterrupt != null }
             scenario.onActivity {
-                session.browse("/files")
+                session.browse(ssh.host.root)
                 chat.draft = "Android **message**"
                 chat.submit("Send")
             }
@@ -174,6 +177,93 @@ class TransportTest {
             assertTrue(chat.messages.any { it.text.contains("Fixture **reply**") })
             assertTrue(chat.messages.none { it.delivery == "Delivery unknown" })
             assertEquals("", session.app.notice)
+            if (platform == "windows") {
+                scenario.onActivity {
+                    chat.draft = "Interrupt fixture"
+                    chat.submit("Send")
+                }
+                waitFor { chat.active.isNotBlank() && !chat.sending }
+                scenario.onActivity { chat.interrupt(chat.active) }
+                waitFor { chat.stoppedTurn?.str("status") == "interrupted" }
+                scenario.onActivity { chat.draft = "Unsent draft" }
+                ssh.wire.close()
+                waitFor { session.remote !== ssh && session.online && chat.joined && !chat.loading }
+                assertSame(chat, session.chat)
+                assertEquals("Unsent draft", chat.draft)
+                assertFalse(chat.messages.any { it.text == chat.draft })
+                scenario.onActivity {
+                    session.screenOff()
+                    assertFalse(session.online)
+                    assertSame(session, session.app.session)
+                    session.unlocked()
+                }
+                waitFor { session.online && chat.joined && !chat.loading }
+                assertEquals("Unsent draft", chat.draft)
+                assertEquals(1, chat.messages.count { it.text == "Android **message**" })
+            }
+            if (platform == "windows") {
+                waitFor { chat.stoppedTurn?.str("status") == "interrupted" }
+                scenario.onActivity { chat.resumeWork(chat.stoppedTurn!!.getString("id")) }
+                waitFor { chat.active.isNotBlank() }
+                waitFor { chat.active.isBlank() && chat.stoppedTurn == null }
+                assertEquals("Unsent draft", chat.draft)
+                assertEquals(1, chat.messages.count { it.text == chat.continuation })
+            }
+            if (args.getString("media") == "1") {
+                val pagePort = args.getString("pagePort")!!.toInt()
+                val sent = listOf("readme.md", "report.html", "coast.jpg", "landscape.jpg", "demo.mp4",
+                    "color.mp4", "music.mp3", "notes.txt").map { name ->
+                    context.cacheDir.resolve(name).inputStream().use { vault.ingest(it, name) }
+                }
+                val caption = "Check **these files**"
+                scenario.onActivity {
+                    sent.forEach(vault::hold)
+                    chat.files = sent
+                    chat.draft = caption
+                    chat.submit("Send")
+                }
+                waitFor { !chat.sending && chat.files.isEmpty() && chat.active.isBlank() }
+                val connection = checkNotNull(session.remote)
+                val dir = "${ssh.host.root}/${sent.documentFolder()}"
+                assertEquals(sent.size, connection.list(dir).size)
+                for (file in sent) {
+                    val path = "$dir/${file.name}"
+                    assertEquals(file.digest, connection.fetch(path, vault).digest)
+                }
+                val messages = connection.wire.call("thread/items/list",
+                    obj("threadId" to thread, "limit" to 15, "sortDirection" to "desc", "deferImages" to true))
+                val content = messages.entries().map { it.getJSONObject("item") }
+                    .first { it.str("type") == "userMessage" && it.toString().contains(caption) }.entries("content")
+                for (file in sent.filterNot { it.mime.startsWith("image/") }) {
+                    assertTrue(file.name, content.any { it.str("text").contains(file.name) })
+                }
+                val photos = content.count { it.has("imageRef") || it.str("type") in setOf("image", "localImage") }
+                val shape = "${chat.model} ${chat.capabilities} " + content.map { it.str("type") + "/" + it.keys().asSequence().toList() }
+                assertTrue(shape, "image" in chat.capabilities)
+                assertEquals(shape, 2, photos)
+                if (pagePort > 0) {
+                    val url = "http://localhost:$pagePort/"
+                    scenario.onActivity {
+                        chat.draft = "[Host page]($url)"
+                        chat.submit("Send")
+                    }
+                    waitFor { !chat.sending && chat.active.isBlank() && chat.messages.any { it.text.contains(url) } }
+                    scenario.onActivity {
+                        session.link(url, chat.row.cwd)
+                        assertEquals(url, session.app.linkPrompt)
+                        session.relay(url)
+                        session.app.linkPrompt = ""
+                    }
+                    waitFor { session.forward != null }
+                    Socket("127.0.0.1", session.forward!!.second).use { socket ->
+                        socket.soTimeout = 5000
+                        socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: 127.0.0.1:${session.forward!!.second}\r\nConnection: close\r\n\r\n".toByteArray())
+                        val status = socket.getInputStream().bufferedReader().readLine()
+                        assertTrue(status, status.contains(" 200 "))
+                    }
+                    scenario.onActivity { session.stopRelay() }
+                }
+            }
             scenario.onActivity { session.app.disconnect() }
         }
     }

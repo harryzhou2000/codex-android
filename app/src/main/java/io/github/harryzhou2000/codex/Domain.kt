@@ -101,7 +101,7 @@ data class Project(val id: String, val name: String, val roots: List<String>) {
 /** Resolve server assignments first. Display names never become identity keys. */
 class Projects(val all: List<Project> = emptyList()) {
     private fun normalized(path: String): String {
-        val unix = path.replace('\\', '/').trimEnd('/')
+        val unix = path.replace('\\', '/').removePrefix("//?/").trimEnd('/')
         return if (unix.getOrNull(1) == ':' || unix.startsWith("//")) unix.lowercase() else unix
     }
     private val byId = all.associateBy { it.id }
@@ -114,6 +114,22 @@ class Projects(val all: List<Project> = emptyList()) {
         val match = roots.firstOrNull { (root, _) -> RemotePath.within(root, cwd) } ?: return null
         if (roots.any { it.first == match.first && it.second.id != match.second.id }) return null
         return match.second
+    }
+
+    /** Prefer the most specific project root containing this checkout. */
+    fun fileRoot(row: ThreadRow, allowed: String): String? {
+        val cwd = normalized(row.cwd)
+        val candidates = lookup(row)?.roots.orEmpty().sortedByDescending {
+            val root = normalized(it)
+            if (RemotePath.within(root, cwd)) root.length else -1
+        }
+        return (candidates + row.cwd).firstNotNullOfOrNull { candidate ->
+            val path = runCatching { RemotePath.absolute(candidate.replace('\\', '/').removePrefix("//?/")) }
+                .getOrNull() ?: return@firstNotNullOfOrNull null
+            val base = if (allowed.getOrNull(2) == ':' && path.startsWith(allowed, ignoreCase = true))
+                allowed + path.drop(allowed.length) else path
+            base.takeIf { RemotePath.within(allowed, it) }
+        }
     }
 
     fun key(row: ThreadRow): String {
@@ -147,6 +163,21 @@ data class Asset(val digest: String, val name: String, val mime: String, val siz
         fun from(o: Json) = Asset(o.getString("digest"), o.str("name"), o.str("mime"), o.optLong("size"))
     }
 }
+/** Document sets keep sibling filenames so relative links survive both upload and offline playback. */
+fun List<Asset>.documentFolder(): String? {
+    if (none { it.mime in setOf("text/html", "text/markdown") }) return null
+    require(map { it.name.lowercase() }.distinct().size == size) { "Choose files with unique names for this document." }
+    val reserved = Regex("(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\..*)?")
+    for (item in this) {
+        val name = item.name
+        require(name.isNotBlank() && name == name.cleanName() && !name.endsWith('.') &&
+            name == name.trim() && !reserved.matches(name) && name.none { it in "[]" }) {
+            "Rename $name before uploading with a document."
+        }
+    }
+    return "docs-" + sortedBy { it.name }.joinToString("\u0000") { it.digest + it.name }.digest()
+}
+
 data class Part(val text: String = "", val ref: String = "", val type: String = "", val asset: Asset? = null) {
     fun json() = obj("text" to text, "ref" to ref, "type" to type, "asset" to asset?.json())
     companion object {
@@ -166,6 +197,35 @@ data class Message(
         fun from(o: Json) = Message(o.getString("id"), o.str("role"), o.entries("parts").map(Part::from),
             o.str("turn"), o.str("client"), o.str("delivery"), o.optJSONArray("links")?.strings().orEmpty(),
             o.str("detail"), o.optBoolean("deferred"))
+    }
+}
+
+val Message.timelineKey get() = if (client.isNotEmpty()) "client/$client" else "$turn/$id"
+val Message.isAction get() = role != "user" && role != "assistant"
+
+data class TimelineRow(val message: Message, val group: List<Message>? = null) {
+    val key get() = if (group == null) message.timelineKey else "actions/${message.timelineKey}"
+}
+
+// Walk backwards so loading an older page does not change the key of a folded run.
+// Expanded items remain separate lazy rows, including large diffs and media.
+fun List<Message>.timeline(expanded: Set<String>): List<TimelineRow> = buildList {
+    var end = this@timeline.size
+    while (end > 0) {
+        val newest = this@timeline[end - 1]
+        var start = end - 1
+        if (newest.isAction) while (start > 0) {
+            val prev = this@timeline[start - 1]
+            if (!prev.isAction || prev.turn != newest.turn) break
+            start--
+        }
+        val run = this@timeline.subList(start, end)
+        if (run.size >= 3) {
+            val summary = TimelineRow(newest, run)
+            if (run.any { it.timelineKey in expanded }) run.asReversed().forEach { add(TimelineRow(it)) }
+            add(summary)
+        } else run.asReversed().forEach { add(TimelineRow(it)) }
+        end = start
     }
 }
 

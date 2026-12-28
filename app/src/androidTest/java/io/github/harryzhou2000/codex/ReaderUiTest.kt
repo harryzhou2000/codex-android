@@ -65,6 +65,23 @@ class ReaderUiTest {
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("plot.png").fetchSemanticsNodes().isEmpty() }
     }
 
+    @Test fun foldedActionsKeepTheirDetails() {
+        val chat = start()
+        ui.runOnIdle {
+            chat.messages = listOf(
+                Message("cmd", "command", listOf(Part("build")), detail = "build output"),
+                Message("edit", "changes", listOf(Part("Edited main.kt")), detail = "+line"),
+                Message("img", "image", listOf(Part(ref = "/example/plot.png"))))
+        }
+        ui.onNodeWithText("3 actions").assertExists()
+        ui.onNodeWithText("Edited main.kt").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Expand actions").performClick()
+        ui.onNodeWithText("Edited main.kt").performClick()
+        waitFor(hasText("+line", substring = true))
+        ui.onNodeWithContentDescription("Collapse actions").performScrollTo().performClick()
+        ui.onNodeWithText("Edited main.kt").assertDoesNotExist()
+    }
+
     @Test fun sendPreferenceAndOneShotOverride() {
         val chat = start()
         val state = chat.state
@@ -113,21 +130,75 @@ class ReaderUiTest {
         }
     }
 
+    // Run in separate instrumentation processes with a force-stop between phases.
+    @Test fun draftRestart() {
+        val phase = InstrumentationRegistry.getArguments().getString("draftPhase")
+        assumeTrue(phase != null)
+        val chat = start()
+        val text = "Draft with **media**"
+        if (phase == "save") {
+            val attachment = chat.state.vault.document("Saved file", "draft.md")
+            ui.runOnIdle {
+                chat.state.vault.hold(attachment)
+                chat.files = listOf(attachment)
+            }
+            ui.onNode(hasSetTextAction()).performTextInput(text)
+            ui.activityRule.scenario.close()
+        } else {
+            assertEquals(text, chat.draft)
+            assertEquals("Saved file", chat.state.vault.resolve(chat.files.single())?.readText())
+            ui.onNodeWithContentDescription("Send message").performClick()
+            ui.waitUntil(5000) { chat.files.isEmpty() && chat.draft.isEmpty() }
+        }
+    }
+
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun linkedDocuments() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("media") == "1")
+        val chat = start()
+        val assets = listOf("coast.jpg", "landscape.jpg", "music.mp3", "color.mp4", "demo.mp4", "readme.md", "report.html")
+            .map { name -> ui.activity.cacheDir.resolve(name).inputStream().use { chat.state.vault.ingest(it, name) } }
+        ui.runOnIdle {
+            assets.forEach(chat.state.vault::hold)
+            chat.files = assets
+            chat.draft = "Local **report**"
+        }
+        ui.onNodeWithContentDescription("Send message").performClick()
+        ui.waitUntil(8000) { chat.files.isEmpty() && !chat.sending }
+        for (asset in assets.takeLast(2)) {
+            val path = chat.messages.last().parts.first { it.asset == asset }.ref
+            ui.runOnIdle { chat.state.link(path, "") }
+            waitFor(hasContentDescription("Keep offline"))
+            ui.waitUntil(15000) {
+                ui.onAllNodes(hasContentDescription("Keep offline") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+            }
+            val base = path.substringBeforeLast('/')
+            for (image in assets.take(2)) {
+                val manifest = "manifest/${asset.digest}/$base/$base/${image.name}"
+                assertEquals(image, chat.state.vault.lookup(manifest))
+            }
+            ui.onNodeWithContentDescription("Close viewer").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Close viewer").fetchSemanticsNodes().isEmpty() }
+        }
+    }
+
     @Test fun mediaPlayback() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("fixtures") == "1")
         val chat = start()
-        for (name in listOf("video.mp4", "audio.wav")) {
+        val extra = InstrumentationRegistry.getArguments().getString("media") == "1"
+        for (name in if (extra) listOf("demo.mp4", "color.mp4", "music.mp3") else listOf("video.mp4", "audio.wav")) {
             val input = ui.activity.cacheDir.resolve(name)
             val asset = input.inputStream().use { chat.state.vault.ingest(it, name) }
             ui.runOnIdle {
                 chat.state.vault.hold(asset)
+                chat.messages = emptyList()
                 chat.files = listOf(asset)
                 chat.draft = "**Media**"
             }
             ui.onNodeWithContentDescription("Send message").performClick()
-            val label = if (name == "video.mp4") "Play video" else "Play audio"
+            val label = if (name.endsWith(".mp4")) "Play video" else "Play audio"
             waitFor(hasText(label))
-            ui.onNodeWithText(label).performClick()
+            ui.onAllNodesWithText(label).onFirst().performScrollTo().performClick()
             ui.waitUntil(14000) {
                 ui.runOnUiThread {
                     val player = findPlayer(ui.activity.window.decorView)?.player

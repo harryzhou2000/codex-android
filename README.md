@@ -2,7 +2,7 @@
 
 A lightweight Kotlin and Compose client for your own Codex sessions. Android connects over SSH and runs `codex app-server proxy` on the host. The proxy speaks WebSocket over the SSH channel to the shared daemon. Your Codex login, model provider, tools and running work stay on the host. No extra bridge, bundled browser or public app-server port is required.
 
-**Preview 0.1.0** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
+**Preview 0.1.1** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
 
 ## Connect
 
@@ -17,11 +17,13 @@ The app uses private local storage and excludes settings and files from backups.
 
 - Open **Host options → Remote Codex account** to see the connected daemon's authentication type and, when available, ChatGPT email, plan and workspace. The SSH login is separate. These details are shown only while online and the client never requests an authentication token for this display.
 - Search titles or content, sort sessions, switch to archived sessions, or create a new session. Project names take precedence over paths. Browse related subagents, attached chats and forks. Thread actions include rename, fork, archive and restore.
-- Opening a thread reads history without resuming. Scroll up to page back. Expand tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** opens the separate SFTP browser.
+- Opening a thread reads history without resuming. Scroll up to page back. Three or more consecutive actions in one turn collapse into a single line with counts and failure status. Expand the group and individual tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** from the thread or its project header opens the most specific matching project directory, falling back to the session directory within the host's readable root. The session list's top-level **Files** button still browses the whole approved directory.
 - **Join** resumes a session and may dispatch queued work or an active goal. A running turn alone does not establish a writer conflict. A conflicting writer is shown when reported by the daemon. Retry after that writer releases the session. The client never removes host locks.
 - Tap the title for thread ID, context and routing details. Usage can be unknown until the daemon reports it. Use the permission and model controls below the draft to change access, model and effort. Available options depend on server policy. The thread menu includes goals, queue management and session actions.
 - Tap **+** for photos, videos, audio, files and send settings. An idle send starts a turn. During a turn the per-host default is **Queue**. Hold the send arrow for a one-time **Queue** or **Steer** choice. Steer targets the expected turn ID and never retries as a fresh turn. Codex 0.180.0 controls preemption through the host's `instant_interrupt` feature. The app reads this setting when available and leaves it unchanged. There is no per-message override. Even with instant interruption disabled, a steer may wake waiting tools. Choose Queue to wait. **Interrupt** is a separate confirmed action.
-- If delivery is uncertain, check history and the queue before retrying. Reconnect manually after SSH loss.
+- After joining, **Resume** appears for the latest interrupted or failed turn. Confirm the displayed continuation to start a new turn in the same thread. The app checks the latest turn again before sending. The server does not offer an atomic resume of a stopped inference. If another client is active, coordinate before resuming.
+- Draft text and selected files are stored privately per host, account and thread. They survive closing the app. Resume leaves drafts intact. Sending clears the submitted draft after acknowledgement. If delivery is uncertain, check history and the queue before retrying.
+- Screen off closes SSH and port forwarding. After unlock or an unexpected connection loss the app retries up to four times with increasing delays. It rechecks the pinned host, account and Codex home before rejoining the previously joined chat if it is still open. Rejoining can dispatch pending server work. The app never automatically resends a draft or reopens a forwarded port. Encrypted imported keys may require their passphrase again. After retries, use **Reconnect** on the offline banner. Explicit offline mode and manual disconnect stay offline.
 
 ## Sharing with Desktop
 
@@ -32,6 +34,8 @@ A local Desktop chat may instead belong to a private stdio process. Sharing hist
 ## Rendering and storage
 
 Sent and received Markdown render inline with images, audio and video. Media3 uses device codecs after download. Uploads are checked against their SHA-256 digest. Supported image and audio modalities become model inputs. Videos and unsupported formats are sent as host file links, as shown in the confirmation. Host permissions still apply.
+
+To send linked HTML or Markdown, select the document and its sibling files together. The upload keeps unique, safe filenames in a directory identified by the set of names and content digests. Relative links such as `./photo.jpg` then work online and from cache. The picker does not infer nested directories or automatically collect dependencies. Use the host file browser for existing directory trees. Absolute `file:///` document references resolve against the host's allowed files.
 
 Open a message as a document or select an HTML or Markdown file to use Android System WebView. Static previews use sanitized markup, a private asset origin, disabled JavaScript and blocked network access. Text previews are limited to 4 MiB and document resource fetching has a 24 MiB budget. Complex sites and arbitrary CSS dependencies may be incomplete.
 

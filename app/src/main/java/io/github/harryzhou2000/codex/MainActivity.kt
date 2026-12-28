@@ -52,14 +52,27 @@ class MainActivity : ComponentActivity() {
     private val workspace by viewModels<Workspace>()
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) workspace.disconnect()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (workspace.pending) workspace.disconnect() else workspace.session?.screenOff()
+                }
+                Intent.ACTION_USER_PRESENT -> workspace.session?.unlocked()
+            }
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        registerReceiver(lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        registerReceiver(lockReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) })
         setContent { RemoteApp(workspace) }
+    }
+    override fun onResume() {
+        super.onResume()
+        if (!getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) workspace.session?.unlocked()
+    }
+    override fun onStop() {
+        workspace.session?.flushDrafts()
+        super.onStop()
     }
     override fun onDestroy() {
         unregisterReceiver(lockReceiver)

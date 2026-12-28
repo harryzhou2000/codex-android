@@ -5,8 +5,8 @@ Android 15 (API 35) x86_64 emulator, Windows build host, JDK 17 and Codex 0.180.
 | Check | Preview coverage |
 | --- | --- |
 | Build | Debug, instrumentation and minified preview APKs. Preview about 4.3 MiB, verified with apksigner and installed on the emulator. Lint has warnings and no errors. |
-| JVM | 12 tests including account display and cache partitioning, Markdown and action parsing, document safety, digest reuse, pinning, path boundaries, loopback URLs, acknowledgements, project names, usage, writer errors and an opt-in live daemon read. |
-| Android UI | Local Markdown send, image tool expansion and collapse, image viewer, edit details, selection of a persistent running-turn default and one-shot override, offline HTML and Markdown in WebView, synthetic H.264 video and silent WAV sent through the sample composer and played with Media3. |
+| JVM | 16 tests including draft reload and eviction protection, document upload naming, project directory selection, action grouping, account display and cache partitioning, Markdown and action parsing, document safety, digest reuse, pinning, path boundaries, loopback URLs, acknowledgements, project names, usage, writer errors and an opt-in live daemon read. |
+| Android UI | Local Markdown send, image tool expansion and collapse, image viewer, edit details, selection of a persistent running-turn default and one-shot override, offline HTML and Markdown in WebView, synthetic H.264 video and audio sent through the sample composer and played with Media3. |
 | Windows | Read-only check on a running managed daemon. Separate disposable app-server and mock model for writes. A second independent Android SSH connection rejoins an active thread and steers the original turn. This tests shared server behavior without the Desktop application. A minified preview smoke test opens Host options to check account display, starts a new session, sends a message and checks the reply. |
 | Linux | Ubuntu under WSL with a native Linux Codex binary and disposable app-server. The Android client goes through a Windows-hosted AsyncSSH fixture and the Linux proxy. |
 | SSH integration | Keystore signing, rejection of an incorrect host key, SFTP upload, reuse, fetch, listing, loopback echo and app-server RPC. Both isolated hosts exercise starting a thread, queue operations, steer, rename, settings, goals, item paging, fork, archive, restore, resume and the app's joined chat flow. |
@@ -33,7 +33,7 @@ foreach ($file in "video.mp4","audio.wav") {
 adb shell am instrument -w -e fixtures 1 -e class "$pkg.ReaderUiTest" "$pkg.test/androidx.test.runner.AndroidJUnitRunner"
 ```
 
-For the transport checks use Python 3.11+ with asyncssh and supply the emulator serial. The preview check temporarily replaces the installed debug APK with the preview signed by the same key, then restores debug. With no sandbox flag the script expects a running daemon and performs read-only Codex requests. SFTP and forwarding always use synthetic local fixtures.
+For the transport checks use Python 3.11+ with asyncssh and supply the emulator serial. The preview check temporarily replaces the installed debug APK with the preview signed by the same key, then restores debug. With no sandbox flag the script expects a running daemon and performs read-only Codex requests. SFTP uses a disposable directory. By default forwarding only reaches a local echo fixture.
 
 ```powershell
 python -m venv .toolchain/qa
@@ -43,6 +43,24 @@ python -m venv .toolchain/qa
 ```
 
 For WSL use `--wsl` with the Linux executable as `--codex` in place of the Windows sandbox options. The harness expects an Ubuntu distribution with Python 3.11+.
+
+## Lifecycle and attachment tests
+
+Run the following stages separately against the same installed debug APK and test APK. Use the package variable from the UI test instructions. This exercises an interrupted app lifecycle with a saved attachment.
+
+```powershell
+foreach ($stage in "save", "restore") {
+    adb shell am instrument -w -e draftPhase $stage -e class "$pkg.ReaderUiTest#draftRestart" "$pkg.test/androidx.test.runner.AndroidJUnitRunner"
+    adb shell am force-stop $pkg
+}
+```
+
+The Windows sandbox test closes a live proxy, exercises screen-off and unlock handlers and resumes a manually interrupted turn while retaining a separate unsent draft. The minified APK test checks a marker file in the session folder.
+
+Optional extended checks read eight test files in the debug app's cache. Use two JPEGs named coast.jpg and landscape.jpg, small H.264 clips demo.mp4 and color.mp4, music.mp3, notes.txt and two documents named report.html and readme.md. Reference both photos from each document using sibling paths. Stage them with the same adb push and run-as steps as the playback fixtures. Use only disposable test assets.
+
+- Add `-e media 1` to the reader instrumentation run to exercise both linked documents and the additional playback samples.
+- Add `--media` to the Windows `--sandbox` transport command for uploads and digest readback through a real isolated daemon and synthetic model. The fixture advertises image support. Optionally supply `--local-page PORT` to send a localhost link and check for HTTP 200 at the root of an explicitly selected local service through an SSH forward. The response body is not saved.
 
 ## Remaining validation
 

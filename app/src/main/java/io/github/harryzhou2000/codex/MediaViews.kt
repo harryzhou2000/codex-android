@@ -230,7 +230,7 @@ private val positions = mutableMapOf<String, Long>()
     var error by remember(ref) { mutableStateOf("") }
     var attempt by remember(ref) { mutableIntStateOf(0) }
     var busy by remember(ref) { mutableStateOf(false) }
-    LaunchedEffect(path, attempt, part.asset) {
+    LaunchedEffect(path, attempt, part.asset, state.online) {
         if (part.asset != null && attempt == 0) return@LaunchedEffect
         if (ref.startsWith("data:")) {
             asset = withContext(Dispatchers.IO) { chat.parser.media(ref, "attachment").asset }

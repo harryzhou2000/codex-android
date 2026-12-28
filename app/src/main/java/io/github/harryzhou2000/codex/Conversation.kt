@@ -38,14 +38,15 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     val state = chat.state
     var menu by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf("") }
+    val timeline = remember(chat.messages, chat.expandedActions) { chat.messages.timeline(chat.expandedActions) }
     val list = rememberLazyListState(chat.firstVisible, chat.firstOffset)
     DisposableEffect(chat) {
         onDispose { chat.firstVisible = list.firstVisibleItemIndex; chat.firstOffset = list.firstVisibleItemScrollOffset }
     }
     // Reverse layout keeps the newest item at index zero and preserves the anchor as history grows.
-    LaunchedEffect(list, chat.cursor, chat.loading) {
+    LaunchedEffect(list, chat.cursor, chat.loading, timeline.size) {
         snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }.distinctUntilChanged().collect {
-            if (it >= 0 && it >= chat.messages.size - 5 && chat.cursor.isNotBlank() && !chat.loading) chat.history()
+            if (it >= 0 && it >= timeline.size - 5 && chat.cursor.isNotBlank() && !chat.loading) chat.history()
         }
     }
     val scope = rememberCoroutineScope()
@@ -114,8 +115,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom)) {
-                items(chat.messages.asReversed(), key = { if (it.client.isNotEmpty()) "client/${it.client}" else "${it.turn}/${it.id}" }) {
-                    MessageRow(chat, it)
+                items(timeline, key = { it.key }) { row ->
+                    if (row.group == null) MessageRow(chat, row.message)
+                    else ActionSummary(chat, row.group)
                 }
                 if (chat.cursor.isNotBlank()) item {
                     TextButton({ chat.history() }, Modifier.fillMaxWidth()) { Text("Load older messages") }
@@ -130,6 +132,16 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         state.approvals.firstOrNull { it.params.str("threadId") == chat.id }?.let { approval ->
             Button({ panel = "Request" }, Modifier.fillMaxWidth().padding(horizontal = 15.dp)) { Text("Review pending request") }
         }
+        if (chat.writable && chat.active.isBlank()) chat.stoppedTurn?.let { stopped ->
+            Line(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (stopped.str("status") == "failed") "Turn failed" else "Turn interrupted",
+                        fontWeight = FontWeight.Medium)
+                    stopped.optJSONObject("error")?.str("message")?.takeIf { it.isNotBlank() }?.let { Sub(it.take(200)) }
+                }
+                Action("Resume", true, !chat.sending) { panel = "Resume" }
+            }
+        }
         if (chat.writable) Composer(chat, browse, options) { panel = it }
         else Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 14.dp, vertical = 10.dp)) {
             Icon(IconSet.Lock, null, Modifier.size(17.dp))
@@ -140,10 +152,48 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     if (panel.isNotBlank()) ThreadPanel(chat, panel) { panel = "" }
 }
 
+@Composable private fun ActionSummary(chat: Chat, group: List<Message>) {
+    val expanded = group.any { it.timelineKey in chat.expandedActions }
+    val failed = group.count { it.delivery in setOf("failed", "declined", "cancelled") }
+    val running = group.any { it.delivery == "inProgress" }
+    val counts = group.groupingBy { it.role }.eachCount()
+    val description = counts.entries.joinToString(" · ") { (kind, count) ->
+        val label = when (kind) {
+            "changes" -> "edit"
+            "image" -> "image"
+            "agents" -> "agent"
+            "summary" -> "summary"
+            "search" -> "search"
+            "command" -> "command"
+            else -> "tool"
+        }
+        val plural = when {
+            count == 1 -> label
+            label == "summary" -> "summaries"
+            label == "search" -> "searches"
+            else -> label + "s"
+        }
+        "$count $plural"
+    }
+    Line(Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+        chat.expandedActions = if (expanded) chat.expandedActions - group.map { it.timelineKey }.toSet()
+            else chat.expandedActions + group.last().timelineKey
+    }.padding(vertical = 10.dp)) {
+        Icon(if (expanded) IconSet.KeyboardArrowDown else IconSet.KeyboardArrowRight,
+            if (expanded) "Collapse actions" else "Expand actions", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+        Text("${group.size} actions", fontSize = 14.sp, fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 6.dp))
+        Text(description, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+        if (failed > 0) Text("$failed failed", color = colors.error, fontSize = 13.sp)
+        if (running) CircularProgressIndicator(Modifier.padding(start = 6.dp).size(14.dp), strokeWidth = 2.dp)
+    }
+}
+
 @Composable fun MessageRow(chat: Chat, message: Message) {
     val state = chat.state
     val user = message.role == "user"
-    val action = message.role !in setOf("user", "assistant")
+    val action = message.isAction
     val context = LocalContext.current
     var expanded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
@@ -336,7 +386,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             val direct = kind in listOf("image", "audio") && kind in chat.capabilities
             it.name + " · " + if (direct) "Model input" else "Host file link only"
         }
-        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail\n\nFiles stay in the configured upload directory. File links do not send the media as model input.", "Continue", { confirm = null }) {
+        val linked = if (chat.files.any { it.mime == "text/html" || it.mime == "text/markdown" })
+            "\n\nSelect sibling files together to preserve relative links. Filenames will be kept." else ""
+        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail$linked\n\nFiles stay in the configured upload directory. File links do not send the media as model input.", "Continue", { confirm = null }) {
             confirm = null
             if (target == chat.active) chat.submit(requested)
             else chat.state.app.notice = "Turn changed. Review the draft."

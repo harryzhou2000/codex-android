@@ -62,7 +62,7 @@ def disposable(executable, root):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         (home / "config.toml").write_text(f"""
-model = "gpt-5.4"
+model = "gpt-5.5"
 model_provider = "fixture"
 sandbox_mode = "read-only"
 approval_policy = "never"

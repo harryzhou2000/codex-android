@@ -77,6 +77,16 @@ import org.json.JSONArray
                 Field(name, "Session name") { name = it }
                 Button({ chat.manage("rename", name); close() }, enabled = name.isNotBlank()) { Text("Save") }
             }
+            "Resume" -> {
+                val target = remember { chat.stoppedTurn?.str("id") }
+                Text("Start a new turn in this chat with the following message?")
+                Text(chat.continuation, fontWeight = FontWeight.Medium)
+                Sub("Your draft and attachments will stay in the composer.")
+                Button({ chat.resumeWork(checkNotNull(target)); close() }, enabled = target != null &&
+                    chat.stoppedTurn?.str("id") == target && chat.active.isBlank() && chat.writable && !chat.sending) {
+                    Text("Resume work")
+                }
+            }
             "Interrupt" -> {
                 val target = remember { chat.active }
                 Text("Stop the running turn? Queued messages may still be pending.")

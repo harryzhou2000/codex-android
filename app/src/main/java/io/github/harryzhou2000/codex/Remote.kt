@@ -161,12 +161,27 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         return true
     }
 
-    fun upload(asset: Asset, vault: Vault, progress: (Long) -> Unit): String = sftp {
+    fun upload(asset: Asset, vault: Vault, bundle: String? = null, progress: (Long) -> Unit): String = sftp {
         require(host.upload.isNotBlank()) { "Set a private host upload directory first" }
         val folder = RemotePath.absolute(host.upload)
         require(folder != "/" && stat(folder).isDir) { "Choose an existing private upload directory" }
         val ext = asset.name.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,10}")) } ?: "bin"
-        val dest = "$folder/${asset.digest}.$ext"
+        val dest = if (bundle == null) "$folder/${asset.digest}.$ext" else {
+            require(bundle.matches(Regex("docs-[a-f0-9]{64}")))
+            val dir = "$folder/$bundle"
+            val path = RemotePath.absolute("$dir/${asset.name}")
+            require(path.substringBeforeLast('/') == dir)
+            try { lstat(dir) } catch (e: SftpException) {
+                if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e
+                mkdir(dir)
+                if (!folder.matches(Regex("^/[A-Za-z]:/.*"))) chmod(448, dir)
+            }
+            val attrs = lstat(dir)
+            require(attrs.isDir && !attrs.isLink && RemotePath.within(realpath(folder), realpath(dir))) {
+                "Unexpected document destination"
+            }
+            path
+        }
         if (!verify(dest, asset)) {
             val tmp = "$folder/.mobile-${UUID.randomUUID()}.partial"
             val file = checkNotNull(vault.resolve(asset)) { "Missing attachment" }
