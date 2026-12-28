@@ -1,7 +1,9 @@
 # Android and local development
+/.toolchain/
 .gradle/
 .kotlin/
 .idea/
+__pycache__/
 *.iml
 **/build/
 local.properties

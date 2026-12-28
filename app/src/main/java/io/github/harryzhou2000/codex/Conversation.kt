@@ -1,0 +1,345 @@
+package io.github.harryzhou2000.codex
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.unit.DpOffset
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+@Composable fun Conversation(chat: Chat, back: () -> Unit, browse: () -> Unit, options: () -> Unit) {
+    val state = chat.state
+    var menu by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf("") }
+    val list = rememberLazyListState(chat.firstVisible, chat.firstOffset)
+    DisposableEffect(chat) {
+        onDispose { chat.firstVisible = list.firstVisibleItemIndex; chat.firstOffset = list.firstVisibleItemScrollOffset }
+    }
+    // Reverse layout keeps the newest item at index zero and preserves the anchor as history grows.
+    LaunchedEffect(list, chat.cursor, chat.loading) {
+        snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }.distinctUntilChanged().collect {
+            if (it >= 0 && it >= chat.messages.size - 5 && chat.cursor.isNotBlank() && !chat.loading) chat.history()
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val latest = chat.messages.lastOrNull()
+    LaunchedEffect(latest?.id) {
+        if (latest?.role == "user" && latest.client.isNotBlank() && latest.delivery.isNotBlank()) list.scrollToItem(0)
+    }
+    Column(Modifier.fillMaxSize()) {
+        Line(Modifier.padding(horizontal = 4.dp)) {
+            Glyph(IconSet.ArrowBack, "Back", onClick = back)
+            Column(Modifier.weight(1f).clickable { panel = "Details" }.padding(vertical = 6.dp)) {
+                Text(chat.row.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (state.demo) "Local preview" else "${state.host.address}  /  ${state.project(chat.row)}",
+                    fontSize = 12.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+            }
+            if (!state.demo) Glyph(IconSet.List, "Related chats") { panel = "Related chats" }
+            Box {
+                Glyph(IconSet.MoreVert, "Thread menu") { menu = true }
+                DropdownMenu(menu, { menu = false }, offset = DpOffset(0.dp, 4.dp)) {
+                    val items = buildList {
+                        add("Details")
+                        if (!state.demo) {
+                            add("Model & permissions")
+                            if (chat.writable && chat.active.isNotBlank()) add("Interrupt")
+                            add("Goal")
+                            add("Queue")
+                            if (state.online) {
+                                add("Refresh")
+                                add("Files")
+                                add("Rename")
+                                add("Fork")
+                                add(if (state.archived) "Restore" else "Archive")
+                                if (chat.joined) add("Leave session")
+                            }
+                        }
+                        add("Host options")
+                    }
+                    items.forEach { label -> DropdownMenuItem({ Text(label) }, {
+                        menu = false
+                        when (label) {
+                            "Host options" -> options()
+                            "Refresh" -> chat.refresh()
+                            "Files" -> browse()
+                            "Leave session" -> chat.detach()
+                            else -> panel = label
+                        }
+                    }) }
+                }
+            }
+        }
+        if (!state.demo) {
+            Strip {
+                Spacer(Modifier.width(6.dp))
+                Action(chat.id.takeLast(8)) { panel = "Details" }
+                Action(chat.usage?.label ?: "Context —") { panel = "Details" }
+                Action("Goal", chat.goal != null) { panel = "Goal" }
+                Action("Queue · ${chat.queue.size}") { panel = "Queue" }
+                Spacer(Modifier.width(6.dp))
+            }
+        }
+        HorizontalDivider()
+        if (chat.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (!chat.loading && chat.messages.isEmpty()) Text("What should we work on?", Modifier.align(Alignment.Center),
+                fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom)) {
+                items(chat.messages.asReversed(), key = { if (it.client.isNotEmpty()) "client/${it.client}" else "${it.turn}/${it.id}" }) {
+                    MessageRow(chat, it)
+                }
+                if (chat.cursor.isNotBlank()) item {
+                    TextButton({ chat.history() }, Modifier.fillMaxWidth()) { Text("Load older messages") }
+                }
+            }
+            val away by remember { derivedStateOf { list.firstVisibleItemIndex > 1 } }
+            if (away) Surface({ scope.launch { list.scrollToItem(0) } }, Modifier.align(Alignment.BottomCenter).padding(6.dp),
+                shape = CircleShape, shadowElevation = 3.dp) {
+                Icon(IconSet.KeyboardArrowDown, "Latest", Modifier.padding(10.dp))
+            }
+        }
+        state.approvals.firstOrNull { it.params.str("threadId") == chat.id }?.let { approval ->
+            Button({ panel = "Request" }, Modifier.fillMaxWidth().padding(horizontal = 15.dp)) { Text("Review pending request") }
+        }
+        if (chat.writable) Composer(chat, browse, options) { panel = it }
+        else Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Icon(IconSet.Lock, null, Modifier.size(17.dp))
+            Sub(chat.badge, Modifier.weight(1f).padding(horizontal = 8.dp))
+            if (state.online && !chat.row.restricted) Action(if (chat.locked) "Retry join" else "Join", true) { panel = "Join" }
+        }
+    }
+    if (panel.isNotBlank()) ThreadPanel(chat, panel) { panel = "" }
+}
+
+@Composable fun MessageRow(chat: Chat, message: Message) {
+    val state = chat.state
+    val user = message.role == "user"
+    val action = message.role !in setOf("user", "assistant")
+    val context = LocalContext.current
+    var expanded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    val first = message.parts.firstOrNull()
+    if (action) {
+        Column {
+            Line(Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                expanded = !expanded
+                if (expanded) chat.expand(message)
+            }.padding(vertical = 9.dp)) {
+                Icon(if (expanded) IconSet.KeyboardArrowDown else IconSet.KeyboardArrowRight, "Expand action", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                val label = when (message.role) {
+                    "image" -> "View image · ${first?.ref?.cleanName().orEmpty()}"
+                    "command" -> "Ran  ${message.text}"
+                    "tool" -> "Used  ${message.text}"
+                    "agents" -> "Agent · ${message.text}"
+                    "search" -> "Searched · ${message.text}"
+                    else -> message.text
+                }
+                Text(label, Modifier.weight(1f).padding(horizontal = 5.dp), color = colors.onSurfaceVariant,
+                    fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (message.delivery.isNotBlank()) Sub(message.delivery)
+            }
+            if (expanded) {
+                if (message.role == "agents" || message.role == "changes") message.links.forEach { ref ->
+                    TextButton({
+                        if (message.role == "agents") state.enterId(ref)
+                        else state.link(ref, chat.row.cwd, chat.id, force = state.online)
+                    }) { Text(ref, maxLines = 3, overflow = TextOverflow.Ellipsis) }
+                }
+                if (message.detail.isNotBlank()) {
+                    Surface(color = colors.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                            SelectionContainer {
+                                val text = if (message.role == "changes") androidx.compose.ui.text.buildAnnotatedString {
+                                    message.detail.lineSequence().take(4000).forEach { line ->
+                                        val start = length
+                                        appendLine(line)
+                                        if (line.startsWith("+") || line.startsWith("-")) addStyle(
+                                            androidx.compose.ui.text.SpanStyle(color = if (line.startsWith("+")) Color(0xff209764) else Color(0xffd85850)), start, length)
+                                    }
+                                } else androidx.compose.ui.text.AnnotatedString(message.detail.take(64000))
+                                Text(text, Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                                    fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp)
+                            }
+                            TextButton({ context.copyValue(message.detail) }) { Text("Copy details") }
+                            val urls = remember(message.detail) {
+                                Regex("""https?://(?:localhost|127\.0\.0\.1|\[::1])(?::\d+)?(?:/[^\s<>"']*)?""")
+                                    .findAll(message.detail).map { it.value }.distinct().take(5).toList()
+                            }
+                            if (state.online) urls.forEach { url ->
+                                TextButton({ state.app.linkPrompt = url }) {
+                                    Text("Forward $url", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+                message.parts.filter { it.ref.isNotBlank() || it.asset != null }.forEach { Embed(chat, it) }
+            }
+        }
+        return
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
+        Column(Modifier.fillMaxWidth(if (user) .91f else 1f)) {
+            Column((if (user) Modifier.clip(shape).background(colors.surfaceContainer).padding(14.dp) else Modifier)
+                .fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                message.parts.forEach { part ->
+                    if (part.text.isNotBlank()) Markdown(chat, part.text)
+                    if (part.ref.isNotBlank() || part.asset != null) Embed(chat, part)
+                }
+                if (message.delivery.isNotEmpty()) Sub(message.delivery)
+            }
+            Row(Modifier.align(if (user) Alignment.End else Alignment.Start)) {
+                Box {
+                    Text(if (user) "You  ···" else "Codex  ···",
+                        Modifier.clickable { menu = true }.padding(vertical = 6.dp, horizontal = 4.dp),
+                        color = colors.onSurfaceVariant, fontSize = 12.sp)
+                    DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem({ Text("Copy Markdown") }, { context.copyValue(message.text); menu = false })
+                        if (message.text.isNotEmpty()) DropdownMenuItem({ Text("Open as document") }, {
+                            menu = false
+                            state.job {
+                                val file = withContext(Dispatchers.IO) { state.vault.document(message.text, "message.md") }
+                                state.show(file, chat.row.cwd + "/message.md")
+                            }
+                        })
+                        if (state.online && message.turn.isNotEmpty() && message.turn != chat.active)
+                            DropdownMenuItem({ Text("Fork through this turn") }, { menu = false; chat.manage("fork", message.turn) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable fun Composer(chat: Chat, browse: () -> Unit, options: () -> Unit, sheet: (String) -> Unit) {
+    val state = chat.state
+    var confirm by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var choosing by remember(chat.active, chat.row.active) { mutableStateOf(false) }
+    fun send(mode: String) {
+        choosing = false
+        if (!state.demo && chat.files.isNotEmpty()) confirm = mode to chat.active
+        else chat.submit(mode)
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+        if (it.isNotEmpty()) chat.state.app.pick(chat, it)
+    }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) {
+        if (it.isNotEmpty()) chat.state.app.pick(chat, it)
+    }
+    val running = chat.active.isNotEmpty() || chat.row.active
+    val intent = if (running) state.defaultMode else "Send"
+    var add by remember { mutableStateOf(false) }
+    val ready = (chat.draft.isNotBlank() || chat.files.isNotEmpty()) && !chat.sending
+    val canQueue = state.queueEnabled || state.demo
+    val canSteer = chat.active.isNotBlank()
+    val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), shape = RoundedCornerShape(26.dp),
+        color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant), shadowElevation = 2.dp) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            if (chat.files.isNotEmpty()) Strip {
+                chat.files.forEachIndexed { i, file -> Action("${file.name.take(20)}  ×", enabled = !chat.sending) { chat.removeFile(i) } }
+            }
+            BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 12.dp),
+                textStyle = LocalTextStyle.current.copy(color = colors.onSurface), enabled = !chat.sending, maxLines = 6,
+                cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
+                    if (chat.draft.isEmpty()) Text(if (chat.state.demo) "Write Markdown or add media…" else "Ask a follow-up…", color = colors.onSurfaceVariant)
+                    inner()
+                })
+            Line {
+                Box {
+                    Glyph(IconSet.Add, "Add files and options", !chat.sending) { add = true }
+                    DropdownMenu(add, { add = false }) {
+                        DropdownMenuItem({ Text("Photos and videos") }, {
+                            add = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest())
+                        })
+                        DropdownMenuItem({ Text("Audio and files") }, { add = false; picker.launch(arrayOf("*/*")) })
+                        HorizontalDivider()
+                        if (!state.demo) {
+                            DropdownMenuItem({ Text("Explore files") }, { add = false; browse() })
+                            DropdownMenuItem({ Text("Manage goal") }, { add = false; sheet("Goal") })
+                            DropdownMenuItem({ Text("View queue") }, { add = false; sheet("Queue") })
+                        }
+                        DropdownMenuItem({ Text("Send settings") }, { add = false; options() })
+                    }
+                }
+                if (state.demo) Sub("Local only", Modifier.weight(1f))
+                else {
+                    val full = chat.permission.contains("full", true) || chat.permission.contains("danger", true)
+                    IconButton({ sheet("Model & permissions") }) {
+                        Icon(if (full) IconSet.Warning else IconSet.Lock,
+                            "Permissions · ${chat.permission.ifBlank { "Unknown" }}",
+                            tint = if (full) colors.error else colors.onSurfaceVariant)
+                    }
+                    Row(Modifier.weight(1f).clip(CircleShape).clickable { sheet("Model & permissions") }
+                        .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(chat.model.ifBlank { "Model" }, Modifier.weight(1f, fill = false),
+                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                        Text("  " + chat.effort.ifBlank { "Default" }.replaceFirstChar { it.uppercase() },
+                            color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
+                        Icon(IconSet.ArrowDropDown, null, Modifier.size(18.dp))
+                    }
+                }
+                if (canSteer && !ready && !chat.sending) {
+                    FilledIconButton({ sheet("Interrupt") }) { Icon(IconSet.Clear, "Stop active turn") }
+                } else Box {
+                    Box(Modifier.size(46.dp).clip(CircleShape)
+                        .background(if (ready) colors.primary else colors.surfaceContainerHighest)
+                        .combinedClickable(enabled = ready, role = androidx.compose.ui.semantics.Role.Button,
+                            onLongClickLabel = if (running) "Choose Queue or Steer" else null,
+                            onLongClick = if (running) ({ choosing = true }) else null,
+                            onClick = { if (available) send(intent) else choosing = true }),
+                        contentAlignment = Alignment.Center) {
+                        Icon(IconSet.KeyboardArrowUp, "$intent message",
+                            tint = if (ready) colors.onPrimary else colors.onSurfaceVariant)
+                    }
+                    DropdownMenu(choosing, { choosing = false }) {
+                        DropdownMenuItem({ Text("Queue after turn") }, { send("Queue") }, enabled = canQueue)
+                        DropdownMenuItem({ Text("Steer current turn") }, { send("Steer") }, enabled = canSteer)
+                    }
+                }
+            }
+        }
+    }
+    confirm?.let { (requested, target) ->
+        val detail = chat.files.joinToString("\n") {
+            val kind = it.mime.substringBefore('/')
+            val direct = kind in listOf("image", "audio") && kind in chat.capabilities
+            it.name + " · " + if (direct) "Model input" else "Host file link only"
+        }
+        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail\n\nFiles stay in the configured upload directory. File links do not send the media as model input.", "Continue", { confirm = null }) {
+            confirm = null
+            if (target == chat.active) chat.submit(requested)
+            else chat.state.app.notice = "Turn changed. Review the draft."
+        }
+    }
+}

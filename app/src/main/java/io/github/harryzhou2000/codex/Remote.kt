@@ -1,0 +1,206 @@
+package io.github.harryzhou2000.codex
+
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SftpException
+import com.jcraft.jsch.UserInfo
+import java.io.Closeable
+import java.security.MessageDigest
+import java.util.UUID
+
+class HostCheck(val actual: String, val changed: Boolean) : Exception("Verify SSH server fingerprint")
+data class Entry(val path: String, val folder: Boolean, val size: Long = 0)
+
+private class Pin(private val expected: String) : HostKeyRepository {
+    var mismatch: HostCheck? = null
+    override fun check(host: String, key: ByteArray): Int {
+        val actual = "SHA256:" + MessageDigest.getInstance("SHA-256").digest(key).base64().trimEnd('=')
+        if (expected == actual) return HostKeyRepository.OK
+        mismatch = HostCheck(actual, expected.isNotBlank())
+        return HostKeyRepository.NOT_INCLUDED
+    }
+    override fun add(hostkey: HostKey, ui: UserInfo?) = Unit
+    override fun remove(host: String?, type: String?) = Unit
+    override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+    override fun getKnownHostsRepositoryID() = "Device pins"
+    override fun getHostKey() = emptyArray<HostKey>()
+    override fun getHostKey(host: String?, type: String?) = emptyArray<HostKey>()
+}
+
+object RemotePath {
+    private val drive = Regex("^/?[a-zA-Z]:/")
+    fun absolute(value: String): String {
+        val raw = value.replace('\\', '/')
+        require((raw.startsWith('/') || drive.containsMatchIn(raw)) && !raw.startsWith("//")) { "Use an absolute host path" }
+        val s = if (drive.containsMatchIn(raw)) "/" + raw.trimStart('/') else raw
+        require(s.split('/').drop(1).withIndex().none { (i, p) ->
+            p == ".." || p == "." || p.any { it in "*?[]\u0000" || it.code < 32 } ||
+                (':' in p && !(i == 0 && drive.containsMatchIn(s)))
+        }) { "Unsafe host path" }
+        return s.trimEnd('/').ifEmpty { "/" }
+    }
+    fun within(root: String, path: String): Boolean {
+        val r = root.trimEnd('/')
+        return r.isNotEmpty() && (path == r || path.startsWith("$r/"))
+    }
+    fun join(base: String, relative: String): String {
+        val name = relative.replace('\\', '/').removePrefix("./")
+        return absolute(if (name.startsWith('/') || drive.containsMatchIn(name)) name else "$base/$name")
+    }
+    fun native(path: String) = if (drive.containsMatchIn(path)) path.removePrefix("/").replace('/', '\\') else path
+}
+
+class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable {
+    private val ssh = JSch()
+    private val session: Session = ssh.getSession(host.user, host.address, host.port)
+    private var channel: ChannelExec? = null
+    lateinit var wire: Wire
+        private set
+    var experimental = true
+        private set
+
+    suspend fun connect(): Json {
+        val pin = Pin(host.fingerprint)
+        ssh.hostKeyRepository = pin
+        configure(ssh)
+        session.setConfig("StrictHostKeyChecking", "yes")
+        session.setConfig("PreferredAuthentications", "publickey")
+        session.setConfig("ForwardAgent", "no")
+        session.serverAliveInterval = 20_000
+        session.serverAliveCountMax = 3
+        try { session.connect(15_000) } catch (e: Exception) { throw pin.mismatch ?: e }
+        return try { initialize(true) } catch (e: RpcError) {
+            if (e.code !in setOf(-32602, -32600)) throw e
+            wire.close()
+            channel?.disconnect()
+            initialize(false)
+        }
+    }
+
+    private suspend fun initialize(optIn: Boolean): Json {
+        experimental = optIn
+        val launcher = host.launcher
+        require(launcher.matches(Regex("""[a-zA-Z0-9_./:\\-]+""")) && !launcher.startsWith("-")) {
+            "Use codex or an executable path without spaces"
+        }
+        val exec = session.openChannel("exec") as ChannelExec
+        channel = exec
+        exec.setPty(false)
+        exec.setCommand("$launcher app-server proxy")
+        wire = Wire(exec.inputStream, exec.outputStream)
+        exec.connect(12_000)
+        return wire.initialize(optIn)
+    }
+
+    fun forward(target: LocalUrl): Int = session.setPortForwardingL("127.0.0.1", 0, target.host, target.port)
+    fun stopForward(port: Int) = session.delPortForwardingL("127.0.0.1", port)
+
+    private fun <T> sftp(action: ChannelSftp.() -> T): T {
+        val channel = session.openChannel("sftp") as ChannelSftp
+        try {
+            channel.connect(15_000)
+            return channel.action()
+        } finally { channel.disconnect() }
+    }
+
+    fun list(path: String): List<Entry> = sftp {
+        val root = RemotePath.absolute(host.root)
+        val folder = RemotePath.absolute(path)
+        require(RemotePath.within(root, folder)) { "Outside the approved media directory" }
+        val actual = realpath(folder)
+        require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
+        val files = mutableListOf<Entry>()
+        ls(actual) { e ->
+            if (e.filename !in setOf(".", "..") && !e.attrs.isLink && (e.attrs.isDir || e.attrs.isReg)) {
+                files += Entry("$folder/${e.filename}", e.attrs.isDir, e.attrs.size)
+            }
+            if (files.size < 5000) ChannelSftp.LsEntrySelector.CONTINUE else ChannelSftp.LsEntrySelector.BREAK
+        }
+        files.sortedWith(compareByDescending<Entry> { it.folder }.thenBy { it.path.lowercase() })
+    }
+
+    fun fetch(path: String, vault: Vault, maxSize: Long = 512L shl 20, progress: (Long) -> Unit = {}): Asset = sftp {
+        require(host.root.isNotBlank()) { "Choose a readable media directory in the host profile" }
+        val root = RemotePath.absolute(host.root)
+        val selected = RemotePath.absolute(path)
+        require(RemotePath.within(root, selected)) { "Outside the approved media directory" }
+        val actual = realpath(selected)
+        require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
+        val attrs = lstat(actual)
+        require(attrs.isReg && attrs.size <= maxSize) { "File exceeds the preview limit or is not a regular file" }
+        val asset = get(actual).use { vault.ingest(it, selected, length = attrs.size, progress = progress) }
+        val after = lstat(actual)
+        check(after.size == attrs.size && after.mTime == attrs.mTime && realpath(selected) == actual) { "File changed. Reload." }
+        vault.bind(selected, asset)
+        asset
+    }
+
+    private fun ChannelSftp.verify(path: String, asset: Asset): Boolean {
+        val attrs = try { lstat(path) } catch (e: SftpException) {
+            if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return false
+            throw e
+        }
+        check(attrs.isReg && attrs.size == asset.size) { "Unexpected upload destination" }
+        val md = MessageDigest.getInstance("SHA-256")
+        get(path).use { stream ->
+            val bytes = ByteArray(65536)
+            var seen = 0L
+            while (true) {
+                val n = stream.read(bytes)
+                if (n < 0) break
+                seen += n
+                check(seen <= asset.size)
+                md.update(bytes, 0, n)
+            }
+        }
+        check(md.digest().hex() == asset.digest) { "Upload verification failed" }
+        return true
+    }
+
+    fun upload(asset: Asset, vault: Vault, progress: (Long) -> Unit): String = sftp {
+        require(host.upload.isNotBlank()) { "Set a private host upload directory first" }
+        val folder = RemotePath.absolute(host.upload)
+        require(folder != "/" && stat(folder).isDir) { "Choose an existing private upload directory" }
+        val ext = asset.name.substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,10}")) } ?: "bin"
+        val dest = "$folder/${asset.digest}.$ext"
+        if (!verify(dest, asset)) {
+            val tmp = "$folder/.mobile-${UUID.randomUUID()}.partial"
+            val file = checkNotNull(vault.resolve(asset)) { "Missing attachment" }
+            var published = false
+            try {
+                file.inputStream().use { input ->
+                    put(tmp).use { output ->
+                        val bytes = ByteArray(65536)
+                        var sent = 0L
+                        while (true) {
+                            val n = input.read(bytes)
+                            if (n < 0) break
+                            output.write(bytes, 0, n)
+                            sent += n
+                            progress(sent)
+                        }
+                    }
+                }
+                if (!folder.matches(Regex("^/[A-Za-z]:/.*"))) chmod(384, tmp)
+                check(verify(tmp, asset))
+                if (!verify(dest, asset)) {
+                    rename(tmp, dest)
+                    published = true
+                }
+            } finally { if (!published) runCatching { rm(tmp) } }
+        }
+        vault.bind(dest, asset)
+        RemotePath.native(dest)
+    }
+
+    override fun close() {
+        if (::wire.isInitialized) wire.close()
+        channel?.disconnect()
+        session.disconnect()
+        ssh.removeAllIdentity()
+    }
+}

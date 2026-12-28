@@ -1,0 +1,180 @@
+package io.github.harryzhou2000.codex
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.security.MessageDigest
+import java.util.Base64
+
+typealias Json = JSONObject
+
+fun obj(vararg fields: Pair<String, Any?>): Json = Json().also { o ->
+    fields.forEach { (k, v) -> if (v != null) o.put(k, v) }
+}
+fun Json.str(k: String, fallback: String = "") = if (isNull(k)) fallback else optString(k, fallback)
+fun Json.entries(k: String = "data"): List<Json> = optJSONArray(k)?.objects().orEmpty()
+fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
+fun JSONArray.strings() = (0 until length()).mapNotNull { opt(it) as? String }
+fun String.digest() = MessageDigest.getInstance("SHA-256").digest(toByteArray()).hex()
+fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
+
+data class Host(
+    val id: String, val address: String, val port: Int, val user: String,
+    val fingerprint: String, val root: String = "", val upload: String = "",
+    val launcher: String = "codex", val imported: Boolean = false
+) {
+    val display get() = "$user@$address"
+    fun json() = obj("id" to id, "address" to address, "port" to port, "user" to user,
+        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported)
+    companion object {
+        fun from(o: Json) = Host(o.getString("id"), o.getString("address"), o.getInt("port"),
+            o.getString("user"), o.str("pin"), o.str("root"), o.str("upload"),
+            o.str("launcher", "codex"), o.optBoolean("imported"))
+    }
+}
+
+data class ThreadRow(
+    val id: String, val name: String, val preview: String, val cwd: String,
+    val project: String, val updated: Long, val created: Long, val status: String,
+    val model: String, val effort: String, val provider: String, val parent: String,
+    val attached: String, val forked: String, val restricted: Boolean, val side: Boolean,
+    val raw: Json
+) {
+    val title get() = name.ifBlank { preview.lineSequence().firstOrNull().orEmpty().take(100) }.ifBlank { "New session" }
+    val active get() = status.startsWith("active")
+    companion object {
+        fun from(o: Json): ThreadRow {
+            val state = o.optJSONObject("status")
+            val flags = state?.optJSONArray("activeFlags")?.strings().orEmpty()
+            val status = when {
+                "waitingOnApproval" in flags -> "active · approval"
+                "waitingOnUserInput" in flags -> "active · input"
+                else -> state?.str("type") ?: "unknown"
+            }
+            return ThreadRow(o.getString("id"), o.str("name", o.str("agentNickname")), o.str("preview"),
+                o.str("cwd"), o.str("projectId"), o.optLong("recencyAt", o.optLong("updatedAt")),
+                o.optLong("createdAt"), status, o.str("model"), o.str("reasoningEffort"),
+                o.str("modelProvider"), o.str("parentThreadId"), o.str("attachedToThreadId"),
+                o.str("forkedFromId"), o.opt("canAcceptDirectInput") == false,
+                o.str("threadSource") == "tui_side_chat", Json().also { compact ->
+                    o.keys().forEach { key -> if (key != "turns") compact.put(key, o.opt(key)) }
+                })
+        }
+    }
+}
+
+data class Project(val id: String, val name: String, val roots: List<String>) {
+    fun json() = obj("id" to id, "name" to name, "roots" to JSONArray(roots.map { obj("path" to it) }))
+    companion object {
+        fun from(data: Json) = Project(data.getString("id"), data.str("name").trim(),
+            data.entries("roots").map { it.str("path") }.filter { it.isNotBlank() })
+    }
+}
+
+/** Resolve server assignments first. Display names never become identity keys. */
+class Projects(val all: List<Project> = emptyList()) {
+    private fun normalized(path: String): String {
+        val unix = path.replace('\\', '/').trimEnd('/')
+        return if (unix.getOrNull(1) == ':' || unix.startsWith("//")) unix.lowercase() else unix
+    }
+    private val byId = all.associateBy { it.id }
+    private val roots = all.flatMap { p -> p.roots.map { normalized(it) to p } }
+        .filter { it.first.isNotBlank() }.sortedByDescending { it.first.length }
+
+    private fun lookup(row: ThreadRow): Project? {
+        if (row.project.isNotBlank()) return byId[row.project]
+        val cwd = normalized(row.cwd)
+        val match = roots.firstOrNull { (root, _) -> RemotePath.within(root, cwd) } ?: return null
+        if (roots.any { it.first == match.first && it.second.id != match.second.id }) return null
+        return match.second
+    }
+
+    fun key(row: ThreadRow): String {
+        val assigned = row.project.ifBlank { lookup(row)?.id.orEmpty() }
+        return if (assigned.isNotBlank()) "id/$assigned" else "cwd/${normalized(row.cwd)}"
+    }
+    fun title(row: ThreadRow): String = lookup(row)?.name?.takeIf { it.isNotBlank() }
+        ?: row.raw.str("projectName").takeIf { it.isNotBlank() }
+        ?: row.cwd.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { "Unassigned" }
+}
+
+enum class Order(val label: String, val key: String, val dir: String) {
+    Recent("Recent", "recency_at", "desc"), Updated("Updated", "updated_at", "desc"),
+    Created("Newest", "created_at", "desc"), Oldest("Oldest", "created_at", "asc"),
+    Name("Title", "updated_at", "desc")
+}
+
+data class Usage(val used: Long, val window: Long, val total: Long) {
+    val label: String get() = if (window <= 0) "$used tokens" else "${(used * 100.0 / window).toInt().coerceIn(0, 100)}% used"
+    companion object {
+        fun from(o: Json) = o.optJSONObject("last")?.let {
+            Usage(it.optLong("totalTokens"), o.optLong("modelContextWindow"),
+                o.optJSONObject("total")?.optLong("totalTokens") ?: 0)
+        }
+    }
+}
+
+data class Asset(val digest: String, val name: String, val mime: String, val size: Long) {
+    fun json() = obj("digest" to digest, "name" to name, "mime" to mime, "size" to size)
+    companion object {
+        fun from(o: Json) = Asset(o.getString("digest"), o.str("name"), o.str("mime"), o.optLong("size"))
+    }
+}
+data class Part(val text: String = "", val ref: String = "", val type: String = "", val asset: Asset? = null) {
+    fun json() = obj("text" to text, "ref" to ref, "type" to type, "asset" to asset?.json())
+    companion object {
+        fun from(o: Json) = Part(o.str("text"), o.str("ref"), o.str("type"), o.optJSONObject("asset")?.let(Asset::from))
+    }
+}
+data class Message(
+    val id: String, val role: String, val parts: List<Part>, val turn: String = "",
+    val client: String = "", val delivery: String = "", val links: List<String> = emptyList(),
+    val detail: String = "", val deferred: Boolean = false
+) {
+    val text get() = parts.joinToString("\n") { it.text }.trim()
+    fun json() = obj("id" to id, "role" to role, "parts" to JSONArray(parts.map(Part::json)),
+        "turn" to turn, "client" to client, "delivery" to delivery, "links" to JSONArray(links),
+        "detail" to detail, "deferred" to deferred)
+    companion object {
+        fun from(o: Json) = Message(o.getString("id"), o.str("role"), o.entries("parts").map(Part::from),
+            o.str("turn"), o.str("client"), o.str("delivery"), o.optJSONArray("links")?.strings().orEmpty(),
+            o.str("detail"), o.optBoolean("deferred"))
+    }
+}
+
+fun List<Message>.merge(next: Message): List<Message> {
+    val index = indexOfFirst { (it.id == next.id && (it.turn == next.turn || it.turn.isBlank())) ||
+        (next.client.isNotBlank() && next.client == it.client) }
+    if (index < 0) return this + next
+    val previous = get(index)
+    val enriched = next.parts.map { part ->
+        val local = previous.parts.firstOrNull { it.ref.isNotEmpty() && it.ref == part.ref }?.asset
+        if (local == null || part.asset != null) part else part.copy(asset = local)
+    }
+    return toMutableList().also { it[index] = next.copy(parts = enriched) }
+}
+
+data class LocalUrl(val url: URI, val host: String, val port: Int) {
+    fun forwarded(localPort: Int) = buildString {
+        append(url.scheme.lowercase()).append("://127.0.0.1:").append(localPort)
+        append(url.rawPath.ifEmpty { "/" })
+        url.rawQuery?.let { append("?").append(it) }
+        url.rawFragment?.let { append("#").append(it) }
+    }
+    companion object {
+        fun parse(value: String): LocalUrl {
+            val uri = URI(value.trim())
+            require(uri.scheme?.lowercase() in setOf("http", "https") && uri.rawUserInfo == null)
+            val host = when (uri.host?.lowercase()) {
+                "localhost", "127.0.0.1" -> "127.0.0.1"
+                "[::1]", "::1" -> "::1"
+                else -> error("Only localhost, 127.0.0.1 or [::1] can be forwarded")
+            }
+            require(!uri.rawAuthority.endsWith(':'))
+            val port = if (uri.port == -1) (if (uri.scheme.equals("https", true)) 443 else 80) else uri.port
+            require(port in 1..65535)
+            return LocalUrl(uri, host, port)
+        }
+    }
+}

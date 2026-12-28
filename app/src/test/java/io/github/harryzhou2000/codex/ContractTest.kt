@@ -1,0 +1,96 @@
+package io.github.harryzhou2000.codex
+
+import org.json.JSONArray
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ContractTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun formatInlineBothDirections() {
+        val body = "**Overview**\n\n![Preview](chart.png)\n\n[Track](mix.wav)\n\n[Watch](vid.mp4)\n\n" +
+            "```html\n<img src=\"code.png\">\n```\n\n|Time|Value|\n|---|---|\n|1|2|"
+        val parser = HistoryParser(Vault(temp.root))
+        val user = parser.parse(obj("id" to "one", "type" to "userMessage",
+            "content" to JSONArray().put(obj("type" to "text", "text" to body))), "turn")!!
+        val reply = parser.parse(obj("id" to "two", "type" to "agentMessage", "text" to body), "turn")!!
+        val blocks = Reader.blocks(user.text)
+        assertEquals(blocks, Reader.blocks(reply.text))
+        assertEquals(listOf("chart.png","mix.wav","vid.mp4"), blocks.filterIsInstance<Block.Media>().map { it.ref })
+        assertEquals("2", blocks.filterIsInstance<Block.Table>().single().rows.last().last())
+        assertTrue(blocks.filterIsInstance<Block.Code>().single().source.contains("code.png"))
+    }
+
+    @Test fun cannotRunRemoteMarkup() {
+        val report = Reader.page("""<script>alert(1)</script><iframe src="file:///priv"></iframe>
+            <img src="../outside.png" onerror="steal()"><img src="https://localhost:5000/go">
+            <a href="javascript:evil()">x</a><img src="plot.png">""", false)
+        for (bad in listOf("alert(", "steal(", "<iframe", "javascript:", "https://localhost")) {
+            assertFalse(bad, report.html.contains(bad))
+        }
+        assertTrue(report.refs.containsValue("plot.png"))
+        assertTrue(runCatching { RemotePath.join("/root/report", "../outside.png") }.isFailure)
+    }
+
+    @Test fun pinnedDocumentsKeepSharedResources() {
+        val storage = Vault(temp.root, 14)
+        val report = storage.document("source", "index.html")
+        val picture = storage.document("picture", "plot.png")
+        storage.savePage(report, "/one", listOf(picture), true)
+        storage.savePage(report, "/two", listOf(picture), true)
+        storage.savePage(report, "/one", emptyList(), false)
+        val reopened = Vault(temp.root, 14)
+        assertTrue(reopened.pinnedPage(report, "/two"))
+        assertTrue(runCatching { reopened.document("oversize", "a") }.isFailure)
+        assertNotNull(reopened.resolve(picture))
+        val page = Reader.page("<style>p{color:blue}</style><link rel=stylesheet href=theme.css><p>Hi</p>", false)
+        assertTrue(page.html.contains("p{color:blue}"))
+        assertTrue(page.refs.containsValue("theme.css"))
+    }
+    @Test fun pathsAreHostNativeAndBounded() {
+        assertEquals("C:\\Work\\图.png", RemotePath.native(RemotePath.join("C:\\Work","图.png")))
+        assertEquals("/work/dir/file", RemotePath.join("/work/dir","./file"))
+        assertFalse(RemotePath.within("/work","/work2/x"))
+        assertFalse(RemotePath.within("/","/sensitive"))
+        listOf("/work/../file", "\\\\server\\share", "/a:b", "/root/*").forEach { ref ->
+            assertTrue(runCatching { RemotePath.absolute(ref) }.isFailure)
+        }
+    }
+
+    @Test fun toolDetails() {
+        val parser = HistoryParser(Vault(temp.root))
+        val changes = JSONArray().put(obj("path" to "app/main.kt", "diff" to "-old\n+new", "kind" to obj("type" to "update")))
+        val row = parser.parse(obj("type" to "fileChange", "id" to "f", "changes" to changes), "turn")!!
+        assertEquals(listOf("app/main.kt"), row.links)
+        assertTrue(row.detail.contains("+new"))
+        val view = parser.parse(obj("id" to "v", "type" to "imageView", "path" to "/tmp/a.png"), "t")!!
+        assertEquals("image", view.role)
+        assertEquals("/tmp/a.png", view.parts.single().ref)
+    }
+
+    @Test fun usageAndWriterErrors() {
+        val usage = Usage.from(obj("last" to obj("totalTokens" to 48000), "total" to obj("totalTokens" to 750000), "modelContextWindow" to 200000))!!
+        assertEquals("24% used", usage.label)
+        val conflict = RpcError(-32600,"thread t already has an active writer")
+        assertTrue(conflict.writerConflict("t"))
+        assertFalse(conflict.writerConflict("another"))
+        assertFalse(RpcError(-32600,"invalid input").writerConflict("t"))
+    }
+
+    @Test fun projectNamesSurviveOfflineAndRespectExplicitAssignments() {
+        val projects = listOf(Project("one", "Desktop", listOf("C:\\Work")),
+            Project("two", "Android", listOf("C:\\Work\\client", "/Users/alex/src")),
+            Project("three", "Android", listOf("/srv/app")))
+        val index = Projects(JSONArray(JSONArray(projects.map(Project::json)).toString()).objects().map(Project::from))
+        fun row(path: String, project: String = "") =
+            ThreadRow.from(obj("id" to "thread", "cwd" to path, "projectId" to project))
+        assertEquals("Android", index.title(row("c:/WORK/client/tests")))
+        assertEquals("Desktop", index.title(row("c:/Work/client/tests", "one")))
+        assertEquals("Android", index.title(row("/Users/alex/src/sub")))
+        assertEquals("src2", index.title(row("/Users/alex/src2")))
+        assertNotEquals(index.key(row("/Users/alex/src")), index.key(row("/srv/app")))
+        assertEquals(index.key(row("C:/Work/client", "two")), index.key(row("/Users/alex/src/sub")))
+    }
+}

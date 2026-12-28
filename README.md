@@ -1,36 +1,49 @@
-# Codex for Android over SSH
+# Codex Remote for Android
 
-Planning repository for a small Android client that connects to an existing Codex app-server daemon on Linux, Windows or macOS. Each host keeps its own account, tools, files and running work. The phone needs SSH access. It never needs a copy of the host's Codex credentials.
+A lightweight Kotlin and Compose client for your own Codex sessions. Android connects over SSH and runs `codex app-server proxy` on the host. The proxy speaks WebSocket over the SSH channel to the shared daemon. Your Codex login, model provider, tools and running work stay on the host. No extra bridge, bundled browser or public app-server port is required.
 
-**First milestone** — send a Markdown message with images, audio and a video in a test conversation. See the formatted message and embedded media immediately in the timeline. Read the reply as it streams, open an HTML report, play and seek, then reopen the same material in airplane mode. Identical bytes referenced by a side chat should occupy one cache entry within that host profile. Changing a file in place must produce a new version.
+**Preview 0.1.0** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
 
-## Plans
+## Connect
 
-| Plan | Decisions and acceptance criteria |
-| --- | --- |
-| [Android architecture options](plans/architecture.md) | Compare native UI with system WebView, a web-first transcript, Custom Tabs and a bundled browser engine. |
-| [01 · Documents, media and storage](plans/01-rendering-and-cache.md) | Render messages inline, upload images, audio and video, preview documents and manage offline storage. |
-| [02 · SSH, keys and local URLs](plans/02-ssh-and-relay.md) | Connect to the shared daemon, protect credentials, fetch files and open a host's localhost service through SSH. |
-| [03 · Sessions and controls](plans/03-sessions-and-control.md) | Browse projects, subagents and side chats. See locks, thread ID and context. Change model, effort and permissions, queue or steer messages and manage goals. |
-| [04 · Build order and tests](plans/04-delivery.md) | Implement small end-to-end slices, measure Android costs and test all three host platforms. |
-| [Protocol baseline](plans/protocol.md) | Versioned upstream evidence, local probe results and compatibility checks. |
+1. On the host, sign in to Codex under the SSH user. Start the shared daemon with `codex app-server daemon start`. Check `codex app-server daemon version` for both CLI and running server versions. The tested version is 0.180.0. Existing daemons can outlive CLI upgrades. A daemon update can interrupt work.
+2. Ensure the SSH account can run `codex app-server proxy` without a terminal, banners on stdout or shell prompts. Use the same Codex home as the other clients. If necessary, enter a simple executable path without spaces or shell arguments in the app. A wrapper on the host can set PATH or CODEX_HOME and must preserve binary stdin/stdout. Enable SFTP for files and SSH TCP forwarding for local URLs.
+3. Select **Add SSH host**. Copy the device public key into the host user's authorized_keys and verify the presented SHA-256 host fingerprint through an independent trusted channel. A changed key is rejected. Only re-enroll after checking it. Keys generated on Android use non-exportable Keystore P-256 signing. Compatible imported keys are encrypted with a Keystore AES key and decrypted in memory when connecting. Passphrases are never saved. Key support depends on Android and JSch.
+4. For media and the file explorer, specify a narrow absolute readable directory and an existing private upload directory inside it. Examples are `/home/me/work` and `/home/me/work/.uploads`, or `D:/work` and `D:/work/.uploads`. The SSH user and Codex must see the same files. Restrict access on the server, especially for shared or writable trees. Client path and realpath checks cannot eliminate filesystem races.
 
-## Proposed architecture
+The app uses private local storage and excludes settings and files from backups. Cached history and artifacts are readable inside the app without unlocking the SSH key. Protect the device with a screen lock. **Forget host** removes local profile data. Revoke the public key and clean up uploaded files on the host separately.
 
-```text
-Android   project list -> thread reader -> document viewer / player
-                 |              |                      |
-            metadata DB   session controls       verified blob store
-                 |              |                      |
-                 +------ one authenticated SSH connection per host ------+
-                                |                      |                |
-Host                 exec: codex app-server proxy    SFTP or helper    direct-tcpip
-                                |                      |                |
-                     WebSocket to control socket     files       approved loopback port
-                                |
-                     existing app-server daemon
+## Sessions and messages
+
+- Search titles or content, sort sessions, switch to archived sessions, or create a new session. Project names take precedence over paths. Browse related subagents, attached chats and forks. Thread actions include rename, fork, archive and restore.
+- Opening a thread reads history without resuming. Scroll up to page back. Expand tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** opens the separate SFTP browser.
+- **Join** resumes a session and may dispatch queued work or an active goal. A running turn alone does not establish a writer conflict. A conflicting writer is shown when reported by the daemon. Retry after that writer releases the session. The client never removes host locks.
+- Tap the title for thread ID, context and routing details. Usage can be unknown until the daemon reports it. Use the permission and model controls below the draft to change access, model and effort. Available options depend on server policy. The thread menu includes goals, queue management and session actions.
+- Tap **+** for photos, videos, audio, files and send settings. An idle send starts a turn. During a turn the per-host default is **Queue**. Hold the send arrow for a one-time **Queue** or **Steer** choice. Steer targets the expected turn ID and never retries as a fresh turn. Codex 0.180.0 controls preemption through the host's `instant_interrupt` feature. The app reads this setting when available and leaves it unchanged. There is no per-message override. Even with instant interruption disabled, a steer may wake waiting tools. Choose Queue to wait. **Interrupt** is a separate confirmed action.
+- If delivery is uncertain, check history and the queue before retrying. Reconnect manually after SSH loss.
+
+## Rendering and storage
+
+Sent and received Markdown render inline with images, audio and video. Media3 uses device codecs after download. Uploads are checked against their SHA-256 digest. Supported image and audio modalities become model inputs. Videos and unsupported formats are sent as host file links, as shown in the confirmation. Host permissions still apply.
+
+Open a message as a document or select an HTML or Markdown file to use Android System WebView. Static previews use sanitized markup, a private asset origin, disabled JavaScript and blocked network access. Text previews are limited to 4 MiB and document resource fetching has a 24 MiB budget. Complex sites and arbitrary CSS dependencies may be incomplete.
+
+The app stores SHA-256 blobs within a host and account scope, with a 512 MiB budget per scope. History snapshots and metadata use separate files. Open content online before going offline. Use the heart in the viewer to keep a file or a document with loaded dependencies. Unpinned media may be evicted. Cached paths can become stale. Reload to fetch changed bytes. Transfers are whole-file and require enough temporary space.
+
+For interactive pages, confirm a host-local HTTP(S) URL from a message or Host options. SSH forwards the host loopback port to a temporary phone loopback port. Open it in a browser. **Other apps on the phone can reach this port** while active. Avoid forwarding sensitive services. Stop it manually or let it expire after ten minutes, screen off or disconnect. Absolute redirects and TLS names may require the original origin.
+
+## Build
+
+Use JDK 17, Android SDK platform 35 and build tools 35.0.0. On Windows unpack the JDK into `.toolchain/jdk-17` and the SDK into `.toolchain/sdk` under this checkout. The environment script keeps Gradle, Android user data and AVDs there too.
+
+```powershell
+. ./tools/env.ps1
+./gradlew.bat :app:assemblePreview :app:testDebugUnitTest :app:lintDebug
+adb install -r app/build/outputs/apk/preview/app-preview.apk
 ```
 
-Start with one Kotlin app, native Markdown and inline media in a paged Compose timeline, the system WebView for documents and Media3 for playback. Keep the protocol and cache interfaces independently testable on the JVM. Load the viewer and player only on demand. A small optional helper can provide verified file manifests and ranges. The base connection requires no new public listener or cloud relay.
+The minified preview uses the local debug signing key for sideloading. Keep that key to install subsequent updates over the same app. The release variant needs production signing. On Unix use `./gradlew` with JAVA_HOME, ANDROID_HOME and GRADLE_USER_HOME set appropriately.
 
-Only planning and protocol investigation are complete. There is no Android build, helper binary or release yet. The name, Android stack and numeric budgets are proposals.
+## Design notes
+
+The original [architecture](plans/architecture.md), [rendering](plans/01-rendering-and-cache.md), [SSH](plans/02-ssh-and-relay.md), [sessions](plans/03-sessions-and-control.md), [delivery targets](plans/04-delivery.md) and [protocol investigation](plans/protocol.md) include future work. See [TESTING.md](TESTING.md) for implemented coverage.

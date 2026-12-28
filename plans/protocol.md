@@ -1,5 +1,13 @@
 # Codex app-server protocol baseline
 
+## Android preview update
+
+The implementation targets **0.180.0**. See [integration results](../TESTING.md). The older probe below is kept for comparison.
+
+The composer reads `experimentalFeature/list` with the joined thread ID and `names: ["instant_interrupt"]` when available. This accounts for project-local host settings. An unknown result does not imply that interruption is disabled. The client sends `turn/steer` with `expectedTurnId` and never writes feature settings. The [0.180.0 session code](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/mod.rs) controls instant interruption. See also the [pending input tests](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/tests/suite/pending_input.rs). Use `thread/queue/add` for input intended to wait until the active turn finishes.
+
+## Original probe
+
 Investigated with **codex-cli 0.177.4** on Windows, 2026-12-28. The mobile client must adapt to the daemon on each host. A local CLI and a running daemon may differ.
 
 ## What was tested
