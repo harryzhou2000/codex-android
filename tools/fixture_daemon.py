@@ -25,7 +25,7 @@ class Model(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if not self.path.endswith("/responses"):
             self.send_error(404)
             return
@@ -44,6 +44,11 @@ class Model(BaseHTTPRequestHandler):
         event("response.output_item.added", item=item, output_index=0)
         time.sleep(2)
         text = "Fixture **reply**"
+        if b"QueueFromPhone" in body:
+            text = "Follow-up received"
+        elif b"ExternalOwner" in body:
+            base = self.server.home.as_posix().replace(" ", "%20")
+            text = f"[Cold report]({base}/project-marker.md)\n\n[Cold audio]({base}/{self.server.home.parent.name}.wav)"
         event("response.output_text.delta", delta=text, item_id=item["id"], output_index=0, content_index=0)
         item["content"].append(dict(type="output_text", text=text))
         event("response.output_item.done", item=item, output_index=0)
@@ -59,6 +64,7 @@ def disposable(executable, root):
     if len(str(sock).encode()) > 100:
         raise RuntimeError("Fixture socket path exceeds platform limit")
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as http:
+        http.home = home
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         (home / "config.toml").write_text(f"""
@@ -99,6 +105,57 @@ supports_websockets = false
                 child.wait(timeout=10)
                 http.shutdown()
                 time.sleep(0.5)
+
+
+@contextmanager
+def external_writer(executable, home):
+    """Keep a separate stdio server attached to a thread in the fixture home."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("CODEX_", "OPENAI_")) and not k.upper().endswith("_PROXY")}
+    env.update(CODEX_HOME=str(home), GIT_ALLOW_PROTOCOL="file")
+    with subprocess.Popen([executable, "app-server", "--stdio"], cwd=home, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, encoding="utf-8") as owner:
+        def send(**msg):
+            owner.stdin.write(json.dumps(msg) + "\n")
+            owner.stdin.flush()
+
+        def receive(match):
+            for line in owner.stdout:
+                msg = json.loads(line)
+                if match(msg):
+                    if "error" in msg:
+                        raise RuntimeError(msg["error"])
+                    return msg
+            raise RuntimeError("External writer closed")
+
+        def rpc(method, **params):
+            key = uuid.uuid4().hex
+            send(id=key, method=method, params=params)
+            return receive(lambda m: m.get("id") == key)["result"]
+
+        timer = threading.Timer(30, owner.terminate)
+        timer.start()
+        try:
+            info = rpc("initialize", clientInfo=dict(name="fixture_owner", version="1"),
+                       capabilities=dict(experimentalApi=True))
+            assert Path(info["codexHome"]).resolve() == home.resolve()
+            send(method="initialized")
+            created = rpc("thread/start", cwd=str(home))
+            assert created["modelProvider"] == "fixture"
+            thread = created["thread"]["id"]
+            png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                   "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            rpc("turn/start", threadId=thread, input=[dict(type="text", text="ExternalOwner"),
+                dict(type="image", url="data:image/png;base64," + png)])
+            receive(lambda m: m.get("method") == "turn/completed")
+            rpc("thread/name/set", threadId=thread, name="Owned fixture")
+            timer.cancel()
+            yield
+        finally:
+            timer.cancel()
+            owner.terminate()
+            owner.wait(timeout=10)
 
 
 if __name__ == "__main__":

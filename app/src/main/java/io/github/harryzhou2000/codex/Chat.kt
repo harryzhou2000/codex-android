@@ -12,6 +12,8 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     var messages by mutableStateOf(listOf<Message>())
     var joined by mutableStateOf(false)
     var loading by mutableStateOf(false)
+    var following by mutableStateOf(false)
+        private set
     var sending by mutableStateOf(false)
     var cursor by mutableStateOf("")
     var active by mutableStateOf("")
@@ -63,6 +65,11 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     private var inMutation = false
     val locked get() = state.locks[id] == true
     val writable get() = state.demo || (state.online && joined && !locked && !row.restricted)
+    val canQueue get() = state.demo || (state.online && state.queueEnabled && !row.restricted && !state.archived)
+    val queueOnly get() = !writable && canQueue
+    var queuedRemotely by mutableStateOf(false)
+        private set
+    private fun canSubmit(mode: String) = if (mode == "Queue") canQueue else writable
     val model get() = settings.str("model", row.model)
     val effort get() = settings.str("effort", settings.str("reasoningEffort", row.effort))
     val permission get() = settings.optJSONObject("activePermissionProfile")?.str("id")
@@ -148,8 +155,8 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     }
 
     private var turnPages = false
-    private suspend fun historyPage(older: Boolean): Json {
-        val params = obj("limit" to 40, "sortDirection" to "desc",
+    private suspend fun historyPage(older: Boolean, limit: Int = 40): Json {
+        val params = obj("limit" to limit, "sortDirection" to "desc",
             "cursor" to cursor.takeIf { older }, "deferImages" to state.experimental.takeIf { it })
         if (!turnPages) {
             try { return request("thread/items/list", params) }
@@ -169,31 +176,45 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         return obj("data" to items, "nextCursor" to turns.str("nextCursor"))
     }
 
-    fun history(older: Boolean = true) {
+    fun history(older: Boolean = true, follow: Boolean = false) {
         if (loading || !state.online || (older && cursor.isEmpty())) return
+        following = follow
         loading = true
         state.job {
             try {
+                // Probe just the last item while waiting for a different writer.
+                if (follow && !turnPages) {
+                    val latest = historyPage(false, 1).entries().firstOrNull() ?: return@job
+                    val item = latest.getJSONObject("item")
+                    val tail = messages.lastOrNull()
+                    if (tail != null && latest.str("turnId") == tail.turn && item.str("id") == tail.id &&
+                        item.str("status") == tail.delivery && (!item.has("text") || item.str("text").trim() == tail.text)) return@job
+                }
                 val page = historyPage(older)
                 val loaded = withContext(Dispatchers.Default) {
                     page.entries().asReversed().mapNotNull {
                         parser.parse(it.getJSONObject("item"), it.str("turnId"))?.copy(deferred = it.optBoolean("outputDeferred"))
                     }
                 }
+                if (follow && (joined || sending || state.chat !== this@Chat)) return@job
                 val before = messages
+                // A different server owns the event stream. Keep paged history and its
+                // cursor when the new page overlaps, otherwise start at the newest page.
+                val overlap = if (follow) before.indexOfFirst { it.timelineKey == loaded.firstOrNull()?.timelineKey } else -1
                 messages = if (older) {
                     val known = before.map { it.turn to it.id }.toSet()
                     loaded.filterNot { (it.turn to it.id) in known } + before
                 } else {
                     val pending = before.filter { it.client.isNotBlank() && it.delivery.isNotBlank() }
                     val merged = if (joined) before.filter { it.turn == active && active.isNotEmpty() } else emptyList()
-                    (pending + merged).fold(loaded) { acc, it ->
+                    val pageItems = if (overlap < 0) loaded else before.take(overlap) + loaded
+                    (pending + merged).fold(pageItems) { acc, it ->
                         if (acc.any { m -> m.id == it.id || it.client.isNotBlank() && m.client == it.client }) acc else acc + it
                     }
                 }
-                cursor = page.str("nextCursor")
-                snapshot()
-            } finally { loading = false }
+                if (overlap < 0) cursor = page.str("nextCursor")
+                if (before != messages) snapshot()
+            } finally { loading = false; following = false }
         }
     }
 
@@ -210,6 +231,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     private fun accept(result: Json) {
         settings = result
         joined = true
+        queuedRemotely = false
         readInterruptSetting()
         state.locks.remove(id)
         state.remember(ThreadRow.from(result.getJSONObject("thread")))
@@ -244,7 +266,9 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             if (e.writerConflict(id)) {
                 state.locks[id] = true
                 joined = false
-                state.app.notice = "Another writer owns this thread. Its history stays readable."
+                state.app.notice = if (canQueue)
+                    "Another client owns this session. Type a follow-up and tap Queue. Join is only needed for direct control."
+                else "Another client owns this session. Retry once it releases the session."
             } else throw e
         } finally { inMutation = false }
     }
@@ -382,7 +406,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     }
     private fun textPart(text: String) = obj("type" to "text", "text" to text, "text_elements" to JSONArray())
     fun submit(mode: String) {
-        if (!writable || sending || inMutation || (draft.isBlank() && files.isEmpty())) return
+        if (!canSubmit(mode) || sending || inMutation || (draft.isBlank() && files.isEmpty())) return
         val target = active
         val connection = state.remote
         val text = draft
@@ -422,7 +446,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                             input.put(textPart("\n[$label]($link)"))
                         }
                     }
-                    check(writable && state.remote === connection && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
+                    check(canSubmit(mode) && state.remote === connection && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
                     val args = obj("clientUserMessageId" to client, "input" to input)
                     val method = when (mode) {
                         "Steer" -> {
@@ -441,6 +465,9 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                     val result = request(method, args)
                     if (mode == "Queue") {
                         messages = messages.filterNot { it.id == client }
+                        queuedRemotely = !joined
+                        android.widget.Toast.makeText(state.app.getApplication<android.app.Application>(),
+                            "Queued on host", android.widget.Toast.LENGTH_SHORT).show()
                         loadQueue()
                     } else {
                         result.optJSONObject("turn")?.let { if (sentVersion == turnVersion) updateTurn(it) }

@@ -17,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -167,16 +169,51 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
     }.graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y), contentScale = ContentScale.Fit)
 }
 
+@Composable fun DownloadFile(state: SessionState, asset: Asset) {
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(asset.mime)) { uri ->
+        state.download = null
+        if (uri != null) state.app.task {
+            state.vault.hold(asset)
+            try {
+                withContext(Dispatchers.IO) {
+                    val source = checkNotNull(state.vault.resolve(asset)) { "File no longer cached. Reload and try again." }
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "w")) { "Cannot write the selected file" }.use { out ->
+                        source.inputStream().use { it.copyTo(out) }
+                    }
+                }
+                android.widget.Toast.makeText(context, "File saved", android.widget.Toast.LENGTH_SHORT).show()
+            } finally { state.vault.release(asset) }
+        }
+    }
+    DisposableEffect(asset) {
+        state.vault.hold(asset)
+        onDispose { state.vault.release(asset) }
+    }
+    var launched by androidx.compose.runtime.saveable.rememberSaveable(asset.digest) { mutableStateOf(false) }
+    LaunchedEffect(asset) {
+        if (!launched) {
+            launched = true
+            try { picker.launch(asset.name.cleanName()) }
+            catch (e: Exception) { state.download = null; state.app.notice = e.display() }
+        }
+    }
+}
+
 private var activePlayback by mutableStateOf<String?>(null)
 private val positions = mutableMapOf<String, Long>()
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-@Composable fun Playback(file: File, asset: Asset, expanded: Boolean = false) {
+@Composable fun Playback(file: File, asset: Asset, expanded: Boolean = false, start: Boolean = false) {
     val context = LocalContext.current
     val token = remember(file) { java.util.UUID.randomUUID().toString() }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val audio = asset.mime.startsWith("audio/")
     var problem by remember(file) { mutableStateOf("") }
+    LaunchedEffect(token, start) {
+        if (start && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+            activePlayback = token
+    }
     if (activePlayback != token) {
         Line(Modifier.clip(shape).background(colors.surfaceContainer).clickable { activePlayback = token }.padding(14.dp)) {
             Icon(IconSet.PlayArrow, "Play", tint = colors.primary)
@@ -221,17 +258,43 @@ private val positions = mutableMapOf<String, Long>()
     if (problem.isNotBlank()) Sub(problem)
 }
 
+private val downloadIcon = ImageVector.Builder("Download", 24.dp, 24.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(11f, 3f); horizontalLineTo(13f); verticalLineTo(13f)
+        lineTo(17f, 9f); lineTo(18.5f, 10.5f); lineTo(12f, 17f)
+        lineTo(5.5f, 10.5f); lineTo(7f, 9f); lineTo(11f, 13f); close()
+        moveTo(4f, 16f); horizontalLineTo(6f); verticalLineTo(19f); horizontalLineTo(18f)
+        verticalLineTo(16f); horizontalLineTo(20f); verticalLineTo(21f); horizontalLineTo(4f); close()
+    }
+}.build()
+
+private val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).apply {
+    path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+        moveTo(4f, 10f); verticalLineTo(4f); horizontalLineTo(10f)
+        moveTo(14f, 4f); horizontalLineTo(20f); verticalLineTo(10f)
+        moveTo(20f, 14f); verticalLineTo(20f); horizontalLineTo(14f)
+        moveTo(10f, 20f); horizontalLineTo(4f); verticalLineTo(14f)
+    }
+}.build()
+
 @Composable fun Embed(chat: Chat, part: Part, caption: String = "") {
     val state = chat.state
     val ref = part.ref
     val base = chat.row.cwd
     val path = remember(ref, base) { runCatching { state.resolve(ref, base) }.getOrNull() }
-    var asset by remember(ref, part.asset) { mutableStateOf(part.asset) }
+    var asset by remember(path, ref, part.asset) { mutableStateOf(part.asset) }
+    var play by remember(path, ref) { mutableStateOf(false) }
+    val kind = if (part.type in setOf("image", "audio", "video")) part.type
+        else mediaType(path ?: ref).substringBefore('/')
+    val inline = kind in setOf("image", "audio", "video")
     var error by remember(ref) { mutableStateOf("") }
-    var attempt by remember(ref) { mutableIntStateOf(0) }
+    val opened = state.app.viewer?.takeIf { it.origin == path }?.asset
+    val allowed = path != null && (path.startsWith("image-ref:") || state.remote?.readRoot(path) != null)
     var busy by remember(ref) { mutableStateOf(false) }
-    LaunchedEffect(path, attempt, part.asset, state.online) {
-        if (part.asset != null && attempt == 0) return@LaunchedEffect
+    LaunchedEffect(path, allowed, opened, part.asset, state.online) {
+        if (opened != null) { asset = opened; return@LaunchedEffect }
+        if (asset?.let(state.vault::resolve) != null) return@LaunchedEffect
+        error = ""
         if (ref.startsWith("data:")) {
             asset = withContext(Dispatchers.IO) { chat.parser.media(ref, "attachment").asset }
             if (asset == null) error = "Unsupported embedded file"
@@ -241,13 +304,10 @@ private val positions = mutableMapOf<String, Long>()
         busy = true
         try {
             val cached = withContext(Dispatchers.IO) { state.vault.lookup(path) }
-            val allowed = path.startsWith("image-ref:") || runCatching {
-                RemotePath.within(RemotePath.absolute(state.host.root), path)
-            }.getOrDefault(false)
-            if (cached != null && attempt == 0) asset = cached
-            else if (state.online && allowed && (attempt > 0 || path.startsWith("image-ref:") ||
+            if (cached != null) asset = cached
+            else if (state.online && allowed && (path.startsWith("image-ref:") ||
                     part.type == "image" || mediaType(path).startsWith("image/"))) {
-                asset = state.fetch(ref, base, chat.id, force = attempt > 0)
+                asset = state.fetch(ref, base, chat.id)
             }
         } catch (e: Exception) { error = e.display() }
         finally { busy = false }
@@ -255,14 +315,41 @@ private val positions = mutableMapOf<String, Long>()
     val current = asset
     val file = current?.let(state.vault::resolve)
     if (current == null || file == null) {
-        Surface(shape = shape, color = colors.surfaceContainer, onClick = {
-            if (path == null) state.link(ref, base, chat.id)
-            else if (state.online) { error = ""; attempt++ }
-            else state.app.notice = "This file is not cached."
-        }) {
-            Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                Text(caption.ifBlank { if (ref.startsWith("image-ref:") || ref.startsWith("data:")) "Embedded media" else ref.cleanName() }, maxLines = 2)
-                Sub(error.ifBlank { if (busy) "Loading…" else if (state.online) "Tap to load" else "Unavailable offline" })
+        fun load(action: String) {
+            when {
+                ref.startsWith("data:") -> state.app.notice = "Unsupported embedded file"
+                !state.online && path != null -> state.app.notice = "This file is not cached."
+                else -> state.link(ref, base, chat.id) { loaded ->
+                    asset = loaded
+                    when (action) {
+                        "inline" -> play = kind == "audio" || kind == "video"
+                        "download" -> state.download = loaded
+                        else -> { activePlayback = null; state.show(loaded, path.orEmpty()) }
+                    }
+                }
+            }
+        }
+        val playable = kind == "audio" || kind == "video"
+        Surface(shape = shape, color = colors.surfaceContainer) {
+            Line {
+                Row(Modifier.weight(1f).clickable { load(if (inline) "inline" else "open") }.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (playable) Icon(IconSet.PlayArrow, null, Modifier.padding(end = 8.dp), tint = colors.primary)
+                    Column {
+                        Text(caption.ifBlank { if (ref.startsWith("image-ref:") || ref.startsWith("data:")) "Embedded media" else ref.cleanName() }, maxLines = 2)
+                        Sub(error.ifBlank { when {
+                            busy -> "Loading…"
+                            !state.online -> "Unavailable offline"
+                            playable -> "Play $kind"
+                            inline -> "Show image"
+                            else -> "Open file"
+                        } })
+                    }
+                }
+                if (state.online && path != null && inline) {
+                    Glyph(downloadIcon, "Download file") { load("download") }
+                    Glyph(expandIcon, "Expand file") { load("open") }
+                }
             }
         }
         return
@@ -273,14 +360,15 @@ private val positions = mutableMapOf<String, Long>()
         when (current.mime.substringBefore('/')) {
             "image" -> Picture(file, caption.ifBlank { current.name }, false, Modifier.fillMaxWidth()
                 .heightIn(min = 54.dp, max = 290.dp).clip(shape).clickable { expand() })
-            "audio", "video" -> Playback(file, current)
+            "audio", "video" -> Playback(file, current, start = play)
         }
         Line(Modifier.clip(RoundedCornerShape(12.dp)).clickable { expand() }.padding(vertical = 8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(caption.ifBlank { current.name }, fontSize = 14.sp, color = colors.primary, maxLines = 2)
                 Sub(current.size.pretty() + " · " + current.mime)
             }
-            Icon(IconSet.KeyboardArrowRight, "Expand file", tint = colors.onSurfaceVariant)
+            Glyph(downloadIcon, "Download file") { state.download = current }
+            Glyph(expandIcon, "Expand file") { expand() }
         }
     }
 }
@@ -332,6 +420,7 @@ private val positions = mutableMapOf<String, Long>()
                 Line(Modifier.padding(horizontal = 12.dp)) {
                     Sub("${asset.size.pretty()} · SHA-256 ${asset.digest.take(12)}…",
                         Modifier.weight(1f).clickable { context.copyValue(asset.digest) })
+                    TextButton({ state.download = asset }, enabled = file != null) { Text("Download") }
                     if (state.online && opened.origin.isNotBlank() && !opened.origin.startsWith("image-ref:"))
                         Glyph(IconSet.Refresh, "Reload file") { state.link(opened.origin, "", force = true) }
                 }

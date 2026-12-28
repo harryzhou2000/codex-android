@@ -1,6 +1,7 @@
 package io.github.harryzhou2000.codex
 
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -49,10 +50,31 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             if (it >= 0 && it >= timeline.size - 5 && chat.cursor.isNotBlank() && !chat.loading) chat.history()
         }
     }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(chat, lifecycle, chat.queueOnly, chat.locked, chat.queuedRemotely) {
+        if (chat.queueOnly && (chat.locked || chat.queuedRemotely)) {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                while (true) {
+                    delay(6000)
+                    if (!chat.sending && !chat.loading && state.app.viewer == null) {
+                        chat.loadQueue()
+                        chat.history(older = false, follow = true)
+                    }
+                }
+            }
+        }
+    }
     val scope = rememberCoroutineScope()
     val latest = chat.messages.lastOrNull()
+    var atEnd by remember(chat) { mutableStateOf(chat.firstVisible == 0 && chat.firstOffset == 0) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) atEnd = list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0
+        }
+    }
     LaunchedEffect(latest?.id) {
-        if (latest?.role == "user" && latest.client.isNotBlank() && latest.delivery.isNotBlank()) list.scrollToItem(0)
+        if (latest?.role == "user" && latest.client.isNotBlank() && latest.delivery.isNotBlank() ||
+            chat.queueOnly && atEnd && !list.isScrollInProgress) list.scrollToItem(0)
     }
     Column(Modifier.fillMaxSize()) {
         Line(Modifier.padding(horizontal = 4.dp)) {
@@ -108,7 +130,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             }
         }
         HorizontalDivider()
-        if (chat.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (chat.loading && !chat.following) LinearProgressIndicator(Modifier.fillMaxWidth())
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!chat.loading && chat.messages.isEmpty()) Text("What should we work on?", Modifier.align(Alignment.Center),
                 fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
@@ -123,7 +145,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                     TextButton({ chat.history() }, Modifier.fillMaxWidth()) { Text("Load older messages") }
                 }
             }
-            val away by remember { derivedStateOf { list.firstVisibleItemIndex > 1 } }
+            val away by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 200 } }
             if (away) Surface({ scope.launch { list.scrollToItem(0) } }, Modifier.align(Alignment.BottomCenter).padding(6.dp),
                 shape = CircleShape, shadowElevation = 3.dp) {
                 Icon(IconSet.KeyboardArrowDown, "Latest", Modifier.padding(10.dp))
@@ -142,7 +164,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 Action("Resume", true, !chat.sending) { panel = "Resume" }
             }
         }
-        if (chat.writable) Composer(chat, browse, options) { panel = it }
+        if (chat.writable || chat.queueOnly) Composer(chat, browse, options) { panel = it }
         else Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 14.dp, vertical = 10.dp)) {
             Icon(IconSet.Lock, null, Modifier.size(17.dp))
             Sub(chat.badge, Modifier.weight(1f).padding(horizontal = 8.dp))
@@ -307,11 +329,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         if (it.isNotEmpty()) chat.state.app.pick(chat, it)
     }
     val running = chat.active.isNotEmpty() || chat.row.active
-    val intent = if (running) state.defaultMode else "Send"
+    val intent = if (chat.queueOnly) "Queue" else if (running) state.defaultMode else "Send"
     var add by remember { mutableStateOf(false) }
     val ready = (chat.draft.isNotBlank() || chat.files.isNotEmpty()) && !chat.sending
-    val canQueue = state.queueEnabled || state.demo
-    val canSteer = chat.active.isNotBlank()
+    val canQueue = chat.canQueue
+    val canSteer = chat.writable && chat.active.isNotBlank()
     val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
     Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), shape = RoundedCornerShape(26.dp),
         color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant), shadowElevation = 2.dp) {
@@ -322,7 +344,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 12.dp),
                 textStyle = LocalTextStyle.current.copy(color = colors.onSurface), enabled = !chat.sending, maxLines = 6,
                 cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
-                    if (chat.draft.isEmpty()) Text(if (chat.state.demo) "Write Markdown or add media…" else "Ask a follow-up…", color = colors.onSurfaceVariant)
+                    if (chat.draft.isEmpty()) Text(if (chat.state.demo) "Write Markdown or add media…" else if (chat.queueOnly) "Queue a follow-up…" else "Ask a follow-up…", color = colors.onSurfaceVariant)
                     inner()
                 })
             Line {
@@ -343,7 +365,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                     }
                 }
                 if (state.demo) Sub("Local only", Modifier.weight(1f))
-                else {
+                else if (chat.queueOnly) {
+                    Column(Modifier.weight(1f)) {
+                        Sub(if (chat.locked) "Locked elsewhere" else "Queue only")
+                        Text(if (chat.locked) "Retry join" else "Join", color = colors.primary,
+                            modifier = Modifier.clickable(enabled = !chat.sending) { sheet("Join") }.padding(vertical = 4.dp))
+                    }
+                } else {
                     val full = chat.permission.contains("full", true) || chat.permission.contains("danger", true)
                     IconButton({ sheet("Model & permissions") }) {
                         Icon(if (full) IconSet.Warning else IconSet.Lock,
@@ -359,7 +387,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                         Icon(IconSet.ArrowDropDown, null, Modifier.size(18.dp))
                     }
                 }
-                if (canSteer && !ready && !chat.sending) {
+                if (chat.queueOnly) {
+                    Button({ send("Queue") }, enabled = ready) { Text("Queue") }
+                } else if (canSteer && !ready && !chat.sending) {
                     FilledIconButton({ sheet("Interrupt") }) { Icon(IconSet.Clear, "Stop active turn") }
                 } else Box {
                     Box(Modifier.size(46.dp).clip(CircleShape)

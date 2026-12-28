@@ -174,7 +174,13 @@ fun Context.openUrl(link: String) {
                 val session = app.session
                 if (session == null) HostList(app) else key(session) {
                     WorkspaceScreen(session)
+                    session.download?.let { DownloadFile(session, it) }
                     app.viewer?.let { Viewer(session, it) }
+                    session.folderRequest?.let { request ->
+                        Confirm("Read host folder?",
+                            "${session.host.display}\n${RemotePath.native(request.path)}\n\nAllow chats and documents to load files in this folder and its subfolders over SFTP until SSH disconnects. Opened files may stay cached.",
+                            "Allow folder", session::dismissFolder, request.accept)
+                    }
                 }
             }
             app.pinCheck?.let { (host, check) ->

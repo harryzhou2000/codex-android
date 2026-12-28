@@ -80,6 +80,16 @@ class ContractTest {
         }
     }
 
+    @Test fun temporaryGrantsRequireAnAbsoluteSubdirectory() {
+        for (unsafe in listOf("", "/", "D:/", "/D:/", "D:", "/x/../y", "//server/share", "relative", "/work/*")) {
+            assertNull(unsafe, RemotePath.grantable(unsafe))
+        }
+        assertEquals("/D:/Work/Media", RemotePath.grantable("\\\\?\\D:\\Work\\Media\\"))
+        assertEquals("/D:/", RemotePath.absolute(RemotePath.absolute("D:/")))
+        assertEquals("/work", RemotePath.grantable("/work/"))
+        assertFalse(RemotePath.within("/D:/media", "/D:/media2/file.jpg"))
+    }
+
     @Test fun projectFilesChooseApprovedRoot() {
         val index = Projects(listOf(
             Project("one", "Mobile", listOf("/srv/app", "/srv/app/android", "D:\\Work\\Mobile")),

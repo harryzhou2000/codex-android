@@ -236,6 +236,7 @@ import org.json.JSONArray
     LaunchedEffect(Unit) { chat.loadQueue() }
     if (!chat.state.queueEnabled) Sub("The daemon does not offer a queue.")
     else if (chat.queue.isEmpty()) Sub("No queued submissions")
+    if (chat.queueOnly) Sub("Type in the chat and tap Queue. The host can run it as soon as the current turn ends. With no active client, it may wait until the session resumes.")
     chat.queue.forEachIndexed { i, item -> key(item.str("id")) {
         val parts = item.entries("input")
         val text = parts.joinToString("\n") { it.str("text") }

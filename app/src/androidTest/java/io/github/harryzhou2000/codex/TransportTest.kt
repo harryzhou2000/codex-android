@@ -25,7 +25,7 @@ class TransportTest {
         assumeTrue(args.getString("preview") == "1")
         check(android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.MODEL.contains("sdk", true))
         val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test",
-            args.getString("pin")!!, args.getString("mediaRoot")!!, "/files")
+            args.getString("pin")!!, "", "/files")
         val prefs = context.getSharedPreferences("workspace", android.content.Context.MODE_PRIVATE)
         val original = JSONArray(prefs.getString("hosts", "[]"))
         val updated = JSONArray(original.objects().filterNot { it.str("id") == id })
@@ -59,6 +59,12 @@ class TransportTest {
                     val path = ssh.upload(doc, vault) {}
                     assertEquals(path, ssh.upload(doc, vault) {})
                     assertEquals(doc.digest, ssh.fetch(path, vault).digest)
+                    assertNull(ssh.readRoot("/other/secret.png"))
+                    assertNull(ssh.readRoot("${folder}2/sibling.png"))
+                    ssh.allowFolder("/other/images")
+                    assertEquals("/other/images", ssh.readRoot("/other/images/a.png"))
+                    assertNull(ssh.readRoot("/other/secret.png"))
+                    assertNull(ssh.readRoot("/other/images2/a.png"))
                     assertTrue(ssh.list(folder).any { RemotePath.native(it.path) == path })
                     val target = LocalUrl.parse("http://127.0.0.1:${args.getString("echoPort")}/path")
                     val port = ssh.forward(target)

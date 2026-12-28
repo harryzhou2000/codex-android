@@ -65,6 +65,24 @@ class ReaderUiTest {
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("plot.png").fetchSemanticsNodes().isEmpty() }
     }
 
+    @Test fun sentImageIsInline() {
+        val chat = start()
+        val bytes = ByteArrayOutputStream()
+        Bitmap.createBitmap(36, 36, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, bytes)
+        val asset = chat.state.vault.ingest(bytes.toByteArray().inputStream(), "sent.png")
+        ui.runOnIdle {
+            chat.state.vault.hold(asset)
+            chat.messages = emptyList()
+            chat.files = listOf(asset)
+        }
+        ui.onNodeWithContentDescription("Send message").performClick()
+        waitFor(hasContentDescription("sent.png"))
+        ui.onNodeWithContentDescription("sent.png").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Download file").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Expand file").performClick()
+        waitFor(hasContentDescription("Close viewer"))
+    }
+
     @Test fun foldedActionsKeepTheirDetails() {
         val chat = start()
         ui.runOnIdle {

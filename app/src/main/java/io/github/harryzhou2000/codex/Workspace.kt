@@ -208,6 +208,25 @@ class SessionState(
     var folder by mutableStateOf("")
     var entries by mutableStateOf(listOf<Entry>())
     var directoryBusy by mutableStateOf(false)
+    data class FolderRequest(val path: String, val accept: () -> Unit)
+    var folderRequest by mutableStateOf<FolderRequest?>(null)
+        private set
+    fun dismissFolder() { folderRequest = null }
+    fun requestFolder(directory: String, next: () -> Unit = {}) {
+        val connection = remote ?: return
+        val safe = RemotePath.grantable(directory)
+        if (safe == null) {
+            app.notice = "Choose a file in a subfolder or configure a readable directory in the host profile."
+            return
+        }
+        folderRequest = FolderRequest(safe) {
+            dismissFolder()
+            if (connection === remote && online) {
+                connection.allowFolder(safe)
+                next()
+            }
+        }
+    }
     var forward by mutableStateOf<Pair<LocalUrl, Int>?>(null)
     var approvals by mutableStateOf(listOf<Approval>())
     var defaultMode by mutableStateOf(app.sendDefault(host))
@@ -304,6 +323,7 @@ class SessionState(
     private fun dropConnection() {
         val old = remote ?: return
         remote = null
+        dismissFolder()
         online = false
         timer?.cancel()
         forward = null
@@ -531,7 +551,12 @@ class SessionState(
 
     fun resolve(ref: String, cwd: String): String {
         if (ref.startsWith("image-ref:") || ref.startsWith("sample:")) return ref
-        val decoded = Uri.decode(ref.substringBefore('#').substringBefore('?'))
+        val local = when {
+            ref.startsWith("file:///", true) -> ref.drop(7)
+            ref.startsWith("\\\\?\\") || ref.startsWith("//?/") -> ref.drop(4)
+            else -> ref
+        }
+        val decoded = Uri.decode(local.substringBefore('#').substringBefore('?'))
         return RemotePath.join(cwd, decoded)
     }
 
@@ -559,10 +584,31 @@ class SessionState(
             asset
         }
     }
-    fun link(ref: String, base: String, id: String = "", force: Boolean = false) {
+    var download by mutableStateOf<Asset?>(null)
+
+    fun link(ref: String, base: String, id: String = "", force: Boolean = false,
+             onLoaded: ((Asset) -> Unit)? = null) {
         if (runCatching { LocalUrl.parse(ref) }.isSuccess) { app.linkPrompt = ref; return }
         if (ref.startsWith("https://") || ref.startsWith("http://")) { app.external = ref; return }
-        app.transfer("Opening file") { show(fetch(ref, base, id, force), resolve(ref, base), force) }
+        app.transfer("Opening file") {
+            val path = resolve(ref, base)
+            fun display(asset: Asset) {
+                if (onLoaded != null) onLoaded(asset) else show(asset, path, force)
+            }
+            if (!force) {
+                val cached = withContext(Dispatchers.IO) { vault.lookup(path) }
+                if (cached != null) { display(cached); return@transfer }
+            }
+            if (online && !path.startsWith("image-ref:") && remote?.readRoot(path) == null) {
+                requestFolder(path.substringBeforeLast('/', "")) { link(ref, base, id, force, onLoaded) }
+                return@transfer
+            }
+            try {
+                display(fetch(ref, base, id, force))
+            } catch (e: com.jcraft.jsch.SftpException) {
+                error("Could not read ${RemotePath.native(path)} via SFTP. ${e.display()} Check the file and SSH account permissions.")
+            }
+        }
     }
     fun sample() {
         val row = ThreadRow.from(obj("id" to "welcome", "name" to "Reader preview", "cwd" to "/example", "preview" to "Markdown, documents and media"))

@@ -1,5 +1,6 @@
 """Verify Android SSH against a disposable, loopback-only endpoint with a real Codex proxy."""
 import argparse
+import hashlib
 from contextlib import nullcontext
 import logging
 import asyncio
@@ -8,11 +9,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import wave
 import re
 import xml.etree.ElementTree as ET
 
 import asyncssh
-from fixture_daemon import disposable
+from fixture_daemon import disposable, external_writer
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--serial", required=True)
@@ -42,14 +44,18 @@ def test(method, **kwargs):
         raise RuntimeError(method)
 
 
-def preview(tunnel, pin, prefix):
+def preview(tunnel, pin, clip):
     """Run only on a disposable emulator with matching debug and preview signing keys."""
-    def find(label, click=False):
-        for _ in range(5):
+    def find(label, click=False, tries=5, last=False):
+        for _ in range(tries):
             tree = adb("exec-out", "uiautomator", "dump", "/dev/tty")
             if "<hierarchy" in tree:
-                for node in ET.fromstring(tree[:tree.index("</hierarchy>") + 12]).iter("node"):
+                nodes = list(ET.fromstring(tree[:tree.index("</hierarchy>") + 12]).iter("node"))
+                if last:
+                    nodes.sort(key=lambda n: int(re.findall(r"\d+", n.get("bounds"))[1]), reverse=True)
+                for node in nodes:
                     if (node.get("text") == label or node.get("content-desc") == label or
+                            label == "Save" and node.get("text", "").lower() == "save" or
                             label == "editor" and node.get("class") == "android.widget.EditText"):
                         if click:
                             x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
@@ -57,9 +63,9 @@ def preview(tunnel, pin, prefix):
                         print("Verified", label, flush=True)
                         return
             time.sleep(0.5)
-        raise AssertionError(label)
+        raise AssertionError((label, re.findall(r'text="([^"]+)"', tree)[:35]))
 
-    params = dict(sshPort=tunnel, pin=pin, preview=1, mediaRoot=prefix)
+    params = dict(sshPort=tunnel, pin=pin, preview=1)
     apk = Path("app/build/outputs/apk")
     test("previewHost", **params)
     try:
@@ -71,6 +77,37 @@ def preview(tunnel, pin, prefix):
         find("Remote Codex account")
         find("No account reported")
         find("Close", True)
+        find("Owned fixture", True)
+        find("Embedded image")
+        find("Cold report", True)
+        find("Read host folder?")
+        find("Cancel", True)
+        find("Cold report", True)
+        find("Allow folder", True)
+        find("Source")
+        find("Close viewer", True)
+        find("Cold audio", True)
+        find("Download file")
+        find("Expand file", True, last=True)
+        find(clip.name)
+        find("Download", True)
+        find("Save", True)
+        find("Close viewer", True)
+        saved = f"/sdcard/Download/{clip.name}"
+        digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+        assert adb("shell", "sha256sum", saved).split()[0] == digest
+        print("Verified downloaded audio digest", flush=True)
+        adb("shell", "rm", saved)
+        find("Join", True)
+        find("Join session", True)
+        find("OK", True)
+        find("Retry join")
+        find("editor", True)
+        adb("shell", "input", "text", "QueueFromPhone")
+        find("Queue", True)
+        find("Follow-up received", tries=10)
+        find("Retry join")
+        find("Back", True)
         find("+  New", True)
         find("Start session", True)
         find("editor", True)
@@ -176,7 +213,13 @@ async def main():
                 try:
                     if args.preview:
                         (Path(root) / "isolated" / "project-marker.md").write_text("# Project files")
-                        await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), prefix.decode())
+                        home = Path(root) / "isolated"
+                        clip = home / (home.parent.name + ".wav")
+                        with wave.open(str(clip), "wb") as audio:
+                            audio.setparams((1, 2, 16000, 0, "NONE", ""))
+                            audio.writeframes(bytes(32000))
+                        with external_writer(os.getenv("CODEX_TEST_OWNER", args.codex), home):
+                            await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), clip)
                         return
                     await asyncio.to_thread(test, "exercise", sshPort=tunnel, echoPort=port,
                                             pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl),

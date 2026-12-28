@@ -1,5 +1,6 @@
 package io.github.harryzhou2000.codex
 
+import androidx.compose.runtime.mutableStateOf
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
@@ -34,15 +35,21 @@ private class Pin(private val expected: String) : HostKeyRepository {
 object RemotePath {
     private val drive = Regex("^/?[a-zA-Z]:/")
     fun absolute(value: String): String {
-        val raw = value.replace('\\', '/')
+        val raw = value.replace('\\', '/').let {
+            if (it.startsWith("//?/") && drive.containsMatchIn(it.drop(4))) it.drop(4) else it
+        }
         require((raw.startsWith('/') || drive.containsMatchIn(raw)) && !raw.startsWith("//")) { "Use an absolute host path" }
         val s = if (drive.containsMatchIn(raw)) "/" + raw.trimStart('/') else raw
         require(s.split('/').drop(1).withIndex().none { (i, p) ->
             p == ".." || p == "." || p.any { it in "*?[]\u0000" || it.code < 32 } ||
                 (':' in p && !(i == 0 && drive.containsMatchIn(s)))
         }) { "Unsafe host path" }
-        return s.trimEnd('/').ifEmpty { "/" }
+        val trimmed = s.trimEnd('/').ifEmpty { "/" }
+        return if (drive.containsMatchIn(s) && trimmed.length == 3) "$trimmed/" else trimmed
     }
+    fun grantable(folder: String): String? = runCatching { absolute(folder) }.getOrNull()
+        ?.takeUnless { it == "/" || (drive.containsMatchIn(it) && it.length == 4) }
+
     fun within(root: String, path: String): Boolean {
         val r = root.trimEnd('/')
         return r.isNotEmpty() && (path == r || path.startsWith("$r/"))
@@ -107,16 +114,25 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         } finally { channel.disconnect() }
     }
 
+    // Extra folders are deliberately scoped to this SSH connection, never to the saved host.
+    private val extraRoots = mutableStateOf(emptySet<String>())
+    private val configuredRoot = runCatching { RemotePath.absolute(host.root) }.getOrNull()?.takeUnless { it == "/" }
+    fun readRoot(path: String): String? = configuredRoot?.takeIf { RemotePath.within(it, path) }
+        ?: extraRoots.value.firstOrNull { RemotePath.within(it, path) }
+
+    fun allowFolder(path: String) {
+        extraRoots.value += requireNotNull(RemotePath.grantable(path))
+    }
+
     fun list(path: String): List<Entry> = sftp {
-        val root = RemotePath.absolute(host.root)
         val folder = RemotePath.absolute(path)
-        require(RemotePath.within(root, folder)) { "Outside the approved media directory" }
+        val root = requireNotNull(readRoot(folder)) { "Outside the approved media directory" }
         val actual = realpath(folder)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val files = mutableListOf<Entry>()
         ls(actual) { e ->
             if (e.filename !in setOf(".", "..") && !e.attrs.isLink && (e.attrs.isDir || e.attrs.isReg)) {
-                files += Entry("$folder/${e.filename}", e.attrs.isDir, e.attrs.size)
+                files += Entry("${folder.trimEnd('/')}/${e.filename}", e.attrs.isDir, e.attrs.size)
             }
             if (files.size < 5000) ChannelSftp.LsEntrySelector.CONTINUE else ChannelSftp.LsEntrySelector.BREAK
         }
@@ -124,10 +140,8 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     }
 
     fun fetch(path: String, vault: Vault, maxSize: Long = 512L shl 20, progress: (Long) -> Unit = {}): Asset = sftp {
-        require(host.root.isNotBlank()) { "Choose a readable media directory in the host profile" }
-        val root = RemotePath.absolute(host.root)
         val selected = RemotePath.absolute(path)
-        require(RemotePath.within(root, selected)) { "Outside the approved media directory" }
+        val root = requireNotNull(readRoot(selected)) { "Outside the approved media directory" }
         val actual = realpath(selected)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val attrs = lstat(actual)

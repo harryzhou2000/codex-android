@@ -250,7 +250,10 @@ fun Long.pretty() = when {
 
 @Composable fun Explorer(state: SessionState, project: ThreadRow?, close: () -> Unit) {
     val allowed = runCatching { RemotePath.absolute(state.host.root) }.getOrNull()?.takeUnless { it == "/" }
-    val root = if (project != null && allowed != null) state.projects.fileRoot(project, allowed) else allowed
+    val candidate = project?.let { state.projects.fileRoot(it) }
+    val root = if (project == null) allowed else
+        allowed?.let { state.projects.fileRoot(project, it) }
+            ?: candidate?.takeIf { state.remote?.readRoot(it) != null }
     var current by remember(root) { mutableStateOf(root.orEmpty()) }
     fun navigate(path: String) {
         if (root != null && RemotePath.within(root, path)) {
@@ -261,7 +264,7 @@ fun Long.pretty() = when {
     var query by remember(state.folder) { mutableStateOf("") }
     fun up() {
         if (current == root || current.isBlank()) close()
-        else navigate(current.substringBeforeLast('/'))
+        else navigate(current.substringBeforeLast('/').let { if (it == root?.trimEnd('/')) root else it })
     }
     BackHandler { up() }
     LaunchedEffect(root, state.online) { navigate(current) }
@@ -277,6 +280,13 @@ fun Long.pretty() = when {
             Glyph(IconSet.Close, "Exit files", onClick = close)
         }
         if (root == null) {
+            if (state.online && candidate != null) {
+                Column(Modifier.padding(20.dp)) {
+                    Sub(RemotePath.native(candidate))
+                    Button({ state.requestFolder(candidate) }) { Text("Open project folder") }
+                }
+                return
+            }
             Sub(if (allowed == null) "Set an absolute readable directory in the host profile to browse via SFTP."
                 else "Project outside the readable directory. Check the host profile for ${project?.cwd}.", Modifier.padding(20.dp))
             return

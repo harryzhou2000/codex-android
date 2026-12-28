@@ -117,7 +117,7 @@ class Projects(val all: List<Project> = emptyList()) {
     }
 
     /** Prefer the most specific project root containing this checkout. */
-    fun fileRoot(row: ThreadRow, allowed: String): String? {
+    fun fileRoot(row: ThreadRow, allowed: String? = null): String? {
         val cwd = normalized(row.cwd)
         val candidates = lookup(row)?.roots.orEmpty().sortedByDescending {
             val root = normalized(it)
@@ -126,6 +126,7 @@ class Projects(val all: List<Project> = emptyList()) {
         return (candidates + row.cwd).firstNotNullOfOrNull { candidate ->
             val path = runCatching { RemotePath.absolute(candidate.replace('\\', '/').removePrefix("//?/")) }
                 .getOrNull() ?: return@firstNotNullOfOrNull null
+            if (allowed == null) return@firstNotNullOfOrNull RemotePath.grantable(path)
             val base = if (allowed.getOrNull(2) == ':' && path.startsWith(allowed, ignoreCase = true))
                 allowed + path.drop(allowed.length) else path
             base.takeIf { RemotePath.within(allowed, it) }
