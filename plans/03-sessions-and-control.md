@@ -41,7 +41,26 @@ Browsing uses `thread/read` for metadata and `thread/turns/list` or `thread/item
 
 Display runtime status independently using `notLoaded`, `idle`, `active`, `systemError` and the waiting-on-approval or waiting-on-input flags. A loaded thread can be shared by multiple clients of one daemon. Lock file existence, a busy turn and a generic RPC failure cannot establish writer conflict. The current schema has no authoritative list-wide writer-lock flag. A future daemon capability could supply read-only lock information for visible rows. Until then, show known conflicts and unknowns accurately.
 
+## Thread header and context
+
+Keep a compact header visible while reading and composing. Show the selected host, project, shortened thread ID with a **Copy full ID** action, model, effort, permission mode and context usage. Tapping opens a detail sheet with the full `thread.id`, working directory, provider, live or cached status, access details and exact token counts. Label `sessionId` and active turn ID separately. Switching to a child replaces every value with that child's data or a placeholder.
+
+- Consume `thread/tokenUsage/updated` by thread ID and turn ID. For example, a last usage of 48,000 and a window of 200,000 displays **48k / 200k · 24% used**. Use `tokenUsage.last.totalTokens` and a positive `tokenUsage.modelContextWindow`. The raw ratio can differ from the TUI's adjusted remaining percentage. Show `tokenUsage.total` separately as cumulative usage.
+- If no window is available, show the last known count without a ratio. If no usage has arrived, show **Unknown**. Mark cached values stale after disconnect. Accept a replay on join without adding it to previous totals. Reject older snapshots superseded by a newer live event.
+- Indicate compaction on the timeline. Invalidate stale estimates after compaction, a model change or reroute. A smaller subsequent token count is valid. Never substitute a goal budget or account rate limit for context capacity.
+
+## Change model, effort and permissions
+
+1. **Inspect.** Use `thread.model`, `modelProvider` and `reasoningEffort` as the saved or last-known selection when browsing. On Join take the effective values from the resume response. Follow `thread/settings/updated.threadSettings` for future settings, including changes from desktop. Show `model/rerouted` separately for the affected turn. Do not join a detached thread just to populate controls.
+2. **Choose.** Page `model/list` for the selected provider. Show model names, available input modalities and only the selected model's `supportedReasoningEfforts`. When changing models, preserve a supported effort or present the model's default for confirmation. Retain an unknown current model as read-only. Revalidate attached media on any selection change.
+3. **Set scope.** Default to **Future turns in this thread**. On supporting daemons send only changed fields via `thread/settings/update` with `threadId`, `model` and/or `effort`. The reply is empty. Reconcile with the authoritative settings notification. For **Current turn only**, use `turn/settings/update` with the exact `turnId` and supported model or effort fields. Handle `targetUnavailable` without redirecting the request to a different turn. An applied change affects subsequent work and cannot rewrite completed steps.
+4. **Permissions.** Show the named profile when available plus the effective file access, writable roots, network access, approval policy and reviewer. Page `permissionProfile/list` for the thread's `cwd`. Respect each profile's `allowed` flag and the restrictions from `configRequirements/read`. Hide or disable disallowed choices. Display unknown or custom configurations accurately. A change in approval prompts alone does not define sandbox access.
+5. **Apply.** Show a before-and-after summary, including any increase in access. Require explicit confirmation for a broader scope. Set a named profile through `permissions` or a supported legacy `sandboxPolicy`, never both. Send an `approvalPolicy` or `approvalsReviewer` only if deliberately changed and allowed. Scope permission mode changes to future thread work. The active-turn endpoint cannot replace the sandbox or approval policy. Never edit global host config or silently weaken restrictions.
+6. **Recover.** Keep the last confirmed selection visible while pending. On rejection, concurrent edits, lost acknowledgement or a missing event, mark it unconfirmed and refresh before retrying. Disable writes on detached, locked or restricted sessions. If independent settings updates are unavailable, offer a supported `turn/start` override only together with an explicit message send. Explain that overrides can persist. Do not send dummy turns or imply that steer and queue carry their own settings.
+
 ## Compose and reconcile
+
+The composer accepts Markdown and [media uploads](01-rendering-and-cache.md#upload-from-android). Keep pending attachments visible through upload, queueing and delivery. Formatting and playback work inline for outgoing and incoming messages, including messages restored from history.
 
 | Intent | RPC and behavior |
 | --- | --- |

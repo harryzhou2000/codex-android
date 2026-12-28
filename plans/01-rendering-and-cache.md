@@ -2,6 +2,31 @@
 
 **Priority one.** A report should look right, open quickly the second time and still work when the host disappears. The reader, full-screen viewer and player all share one verified store. No viewer gets an SSH client.
 
+## Messages render in place
+
+Both sides of every conversation use the same block renderer, including subagents and side chats. Pressing **Send** or **Steer** immediately shows formatted Markdown and embedded local attachments with a pending indicator. **Queue** shows the same preview in the queue until dispatch. A tap on a document can expand it, but reading a message or playing an attachment requires no separate viewer.
+
+- Preserve the original text for copy, edit and retransmission. Render paragraphs, emphasis, links, fenced code, tables, quotes and lists in order. A literal path inside a code fence stays code. Embed Markdown images where they occur. For attached or approved audio and video, show an inline audio player or a playable video poster with duration and seek controls. Keep a stable aspect ratio while loading. Never autoplay.
+- Use typed message parts and recognized Markdown media links to build one ordered list of blocks. Associate each uploaded attachment with its logical slot. Collapse a duplicate link and attachment for that slot while preserving intentionally repeated media in separate paragraphs. Resolve links to approved cached objects first. Show a tap-to-load card for untrusted paths or external sources. An arbitrary URL in generated text cannot initiate a download.
+- Use a stable local message key through upload, queue, dispatch and server confirmation. Match the outgoing `clientUserMessageId` to the queued submission or returned user message `clientId`, then bind the canonical thread, turn and item IDs. Keep the original when acknowledgement is uncertain. Do not coalesce two deliberate sends just because the text or file digest matches.
+- Render incoming deltas progressively. A partial Markdown link or code fence must not cause speculative fetches. Reconcile the completed item without losing scroll position or restarting playback. Reopening history, including output authored from desktop, uses the same renderer and content store.
+
+## Upload from Android
+
+1. Pick images and videos with the [Android photo picker](https://developer.android.com/training/data-storage/shared/photopicker) and audio or files through the system document picker. Accept share intents into a draft with explicit destination selection. Read only granted content URIs. Show thumbnail, size, type, host, thread and remove/cancel controls before transfer. Never send an Android URI to the daemon.
+2. Stage immutable bytes privately and compute the digest while streaming. Check type, byte limits and available space. Preserve originals unless the user chooses a transformation such as removing location metadata. Give each transformed file its own digest. Pin pending bytes until delivery is resolved.
+3. On user action upload through SFTP to a configured, user-approved directory readable by this thread's environment, or use a separately enabled helper upload capability. Prefer a private directory outside repositories. Never expand sandbox permissions to make a file readable. Use generated names, exclusive temporary creation, restrictive per-user access and atomic rename after length and digest verification. Verify via host hashing or read-back when necessary. Avoid overwrites and shell commands. Reuse only a verified remote object within the same authorized scope.
+4. Show progress, pause/cancel, retry and a distinct **Uploaded** state. Separate file transfer success from message delivery. If a transfer fails, retain the draft and keep the incomplete message unsent. Only resume verified compatible partials. Bind the host reference to the existing local blob so the sent bubble needs no download.
+5. Confirm model capabilities and final thread identity before submitting. Use the same attachment representation for supported start, steer and queue inputs. If the active turn changes during upload, retain the draft and require a new steer decision. A queued item may execute much later. Keep host files available through dispatch, reconnect and uncertain delivery. Explain retention and provide deliberate cleanup for unreferenced uploads. Never remove the user's source file.
+
+| Media | What the session shows | What the daemon receives on the baseline |
+| --- | --- | --- |
+| Image | Inline image with zoom and original dimensions | `localImage` with a host path for a model accepting images, or a supported bounded inline representation. |
+| Audio | Inline player with duration and seek | `localAudio` with a host path when the model and server accept audio. |
+| Video or another file | Inline player for playable video, otherwise a file card | A readable host file and an explicit Markdown link in the text, only with the user's agreement. The current protocol has no native video input. |
+
+If a model cannot consume the selected media, explain the limitation before sending. Offer a supported model or a file reference. Never claim a model saw the contents just because the phone rendered them. The host path must work for the selected environment, including Windows and remote workspaces. A link sent to another client should still be useful without the phone's local database.
+
 ## From a turn to a preview
 
 1. Render streaming agent text as incremental Markdown. Keep the unfinished block cheap to replace. On completion, reconcile against the authoritative item and cache its final UTF-8 source. Retain code fences, copy, tables, lists, links, quotes, language hints and horizontal scrolling for wide code. Treat raw HTML in chat as inert text or a separate preview.

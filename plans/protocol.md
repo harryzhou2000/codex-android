@@ -47,12 +47,24 @@ Close the WebSocket and stop only the isolated test processes. For an actual SSH
 | List and search | `thread/list`, title substring, cwd, archive, source, sort, cursor, returned `projectId` and `parentThreadId` | `project/list`, project filter, `thread/search`, relation filters, `attachedToThreadId`, `canAcceptDirectInput` |
 | Read and join | `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/resume`, `thread/unsubscribe` | `thread/items/read`, initial turns page and additional metadata |
 | Send and steer | `turn/start`, `turn/steer`, `turn/interrupt` | Queue add, list, update, delete, reorder and start under `thread/queue/` |
+| Model and effort | `model/list`, `thread/settings/updated`, `model/rerouted`, model and effort on `turn/start` | `thread/settings/update` changes future defaults. `turn/settings/update` targets one live turn. |
+| Permissions | `permissionProfile/list`, `configRequirements/read`, sandbox and approval details on resume | Named `permissions` selection on supported requests, and `activePermissionProfile` on resume |
+| Context | `thread.id`, `thread/tokenUsage/updated`, `thread/compacted` | No additional capability required for the basic display |
+| User media | `UserInput` includes `image`, `localImage`, `audio` and `localAudio`. Read model `inputModalities` before sending. | Queue submissions also take `UserInput[]`. There is no native video part in either schema. |
 | Goals | `thread/goal/get`, `thread/goal/set`, `thread/goal/clear` | Availability still depends on host features and the thread |
 | Files | `fs/getMetadata`, `fs/readFile` returns `dataBase64` | No general content digest and byte-range contract assumed |
 
 Presence in generated types is evidence of the protocol surface. Probe read-only capabilities and inspect actual replies. `initialize` does not return a complete method registry. Cache observations only for the active connection. Distinguish unsupported methods, disabled features, bad parameters, account restrictions and temporary failures. If the opt-in handshake fails, reconnect in default mode. Avoid testing availability with mutations.
 
 The queue change notification carries only `threadId` and also appears in default definitions. It is insufficient evidence of queue RPC support. Older daemons may accept unknown filters and return unrelated rows. The TUI tests the mutually exclusive `attachedToThreadId` and `parentThreadId` filters on a one-row read. On this baseline the response is `-32600` with `attachedToThreadId cannot be combined with parentThreadId or ancestorThreadId`. Always validate returned edges as well.
+
+## Settings, context and uploads
+
+The following observations come from the generated types and versioned source. The disposable Windows test did not send media or change settings.
+
+- `ThreadSettingsUpdateResponse` is empty. Consume `ThreadSettingsUpdatedNotification.threadSettings`. In contrast, `TurnSettingsUpdateResponse.status` is `applied` or `targetUnavailable`. A turn update can change the reviewer, model or effort but has no sandbox or approval-policy field. Never combine `permissions` with `sandboxPolicy`.
+- `ThreadTokenUsageUpdatedNotification.tokenUsage.last.totalTokens` measures the last reported context size. `total.totalTokens` accumulates usage. The TUI adjusts remaining percentage using a 12,000-token baseline in this version. The proposed mobile display labels the raw ratio explicitly. A restored snapshot may be replayed upon attachment.
+- A `localImage` or `localAudio` path is local to the host. The server rejects remote HTTP image inputs. Do not substitute a local relay URL, assume an upload API from a `fileId` field or treat generic `thread/attachment/add` metadata as a media transport. See [upload flow](01-rendering-and-cache.md#upload-from-android).
 
 ## Versioned source evidence
 
@@ -62,3 +74,5 @@ The links below pin the upstream tag used for inspection. Recheck them alongside
 - [Writer ownership](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/rollout/src/writer_lock.rs), [conflicting resume test](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/tests/suite/v2/thread_resume.rs) and [direct-input policy](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_input.rs).
 - [Side-chat discovery and filter probe](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/tui/src/app_server_session/side_chat_history.rs) and [thread source markers](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs).
 - [Queue dispatch tests](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/tests/suite/v2/thread_queue.rs), [start and steer implementation](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/turn_processor.rs) and [goal handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_goal_processor.rs).
+- [Thread settings tests](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs), [live turn settings tests](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/tests/suite/v2/turn_settings_update.rs) and [queued attachment handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_queue_processor.rs).
+- [TUI context calculation](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/tui/src/token_usage.rs) and [usage replay](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/token_usage_replay.rs).

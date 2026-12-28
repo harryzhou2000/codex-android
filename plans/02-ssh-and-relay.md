@@ -39,6 +39,8 @@ Use the [same content store](01-rendering-and-cache.md) regardless of transport.
 
 Proposed helper contract over SSH uses length-delimited requests and bounded binary replies. `hello` advertises version, limits and capabilities. `describe(rootId, relativePath)` opens only an allowed regular file, hashes a stable snapshot and returns an opaque expiring handle, length, type hint, SHA-256 and optional chunk digests. `read(handle, offset, length)` is tied to that version or reports a change. `close` releases it. Bind handles to the SSH session, reject arbitrary commands and arbitrary absolute paths, enforce quotas and timeouts, and release on disconnect. No daemon patch is required. A helper is valuable when hashing on the host avoids retransmitting large movies.
 
+Keep uploads optional and independently authorized. When enabled, `beginUpload(rootId, digest, length, type)` allocates a private temporary object under an approved upload root or confirms an existing verified object. `writeChunk` accepts bounded data for that handle. `finishUpload` verifies the digest, atomically publishes and returns the host path. `abortUpload` discards the temporary object. Reject arbitrary destination paths and invalid offsets. Enforce per-profile quotas, expiry and [attachment retention](01-rendering-and-cache.md#upload-from-android). A read-only helper must reject all upload requests.
+
 ## Host-local URLs
 
 **Example.** A session on the Linux host returns `http://localhost:5173/report?id=7#chart`. Show **Open via SSH** with the host profile, remote port and destination. A tap authorizes this origin for this preview. The service remains on the host. A separate preview for the same port on Windows must go to Windows.
