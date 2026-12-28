@@ -143,6 +143,17 @@ import java.util.Locale
     }
     if (options) Panel("Host options", { options = false }) {
         Sub(if (state.demo) "Offline sample" else "${state.host.display} · ${state.os}")
+        if (!state.demo) {
+            Text("Remote Codex account", fontWeight = FontWeight.SemiBold)
+            val account = state.account
+            if (!state.online || account == null) Sub("Connect to view account details")
+            else {
+                Text(listOf(account.provider, account.plan).filter { it.isNotBlank() }.joinToString(" · "))
+                if (account.email.isNotBlank()) Sub(account.email)
+                if (account.workspace.isNotBlank()) Sub("Workspace · ${account.workspace}")
+            }
+            HorizontalDivider()
+        }
         Text("Send during a running turn", fontWeight = FontWeight.SemiBold)
         Line {
             listOf("Queue", "Steer").forEach { mode ->

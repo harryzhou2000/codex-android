@@ -69,7 +69,14 @@ class TransportTest {
                     ssh.stopForward(port)
                     if (args.getString("sandbox") == "1") {
                         check(server.str("codexHome").endsWith("isolated"))
-                        val thread = writes(ssh.wire)
+                        // The Windows fixture shares one socket across proxy processes.
+                        // The WSL fixture spins up a separate isolated server per SSH exec.
+                        val thread = if (server.str("platformOs") == "windows") {
+                            remote(host).use { peer ->
+                                assertEquals(server.str("codexHome"), peer.connect().str("codexHome"))
+                                writes(ssh.wire, peer.wire)
+                            }
+                        } else writes(ssh.wire)
                         appFlow(ssh, thread, vault, server.str("platformOs"))
                     }
                 }
@@ -80,7 +87,7 @@ class TransportTest {
         }
     }
 
-    private suspend fun writes(wire: Wire): String {
+    private suspend fun writes(wire: Wire, peer: Wire? = null): String {
         val created = wire.call("thread/start")
         check(created.str("modelProvider") == "fixture")
         val id = created.getJSONObject("thread").getString("id")
@@ -100,7 +107,13 @@ class TransportTest {
         val queued = rpc("thread/queue/add", input("Later")).getJSONObject("queuedSubmission").getString("id")
         assertEquals(1, rpc("thread/queue/list").entries().size)
         rpc("thread/queue/delete", obj("queuedSubmissionId" to queued))
-        assertEquals(running, rpc("turn/steer", input("One more detail").put("expectedTurnId", running)).str("turnId"))
+        if (peer != null) {
+            val thread = peer.call("thread/resume", obj("threadId" to id, "excludeTurns" to true)).getJSONObject("thread")
+            assertEquals(id, thread.str("id"))
+            assertEquals("active", thread.getJSONObject("status").str("type"))
+        }
+        val steering = input("One more detail").put("threadId", id).put("expectedTurnId", running)
+        assertEquals(running, (peer ?: wire).call("turn/steer", steering).str("turnId"))
         assertEquals("completed", event("turn/completed").getJSONObject("turn").getString("status"))
         rpc("thread/name/set", obj("name" to "Mobile fixture"))
         rpc("thread/settings/update", obj("effort" to "medium"))

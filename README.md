@@ -15,12 +15,19 @@ The app uses private local storage and excludes settings and files from backups.
 
 ## Sessions and messages
 
+- Open **Host options → Remote Codex account** to see the connected daemon's authentication type and, when available, ChatGPT email, plan and workspace. The SSH login is separate. These details are shown only while online and the client never requests an authentication token for this display.
 - Search titles or content, sort sessions, switch to archived sessions, or create a new session. Project names take precedence over paths. Browse related subagents, attached chats and forks. Thread actions include rename, fork, archive and restore.
 - Opening a thread reads history without resuming. Scroll up to page back. Expand tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** opens the separate SFTP browser.
 - **Join** resumes a session and may dispatch queued work or an active goal. A running turn alone does not establish a writer conflict. A conflicting writer is shown when reported by the daemon. Retry after that writer releases the session. The client never removes host locks.
 - Tap the title for thread ID, context and routing details. Usage can be unknown until the daemon reports it. Use the permission and model controls below the draft to change access, model and effort. Available options depend on server policy. The thread menu includes goals, queue management and session actions.
 - Tap **+** for photos, videos, audio, files and send settings. An idle send starts a turn. During a turn the per-host default is **Queue**. Hold the send arrow for a one-time **Queue** or **Steer** choice. Steer targets the expected turn ID and never retries as a fresh turn. Codex 0.180.0 controls preemption through the host's `instant_interrupt` feature. The app reads this setting when available and leaves it unchanged. There is no per-message override. Even with instant interruption disabled, a steer may wake waiting tools. Choose Queue to wait. **Interrupt** is a separate confirmed action.
 - If delivery is uncertain, check history and the queue before retrying. Reconnect manually after SSH loss.
+
+## Sharing with Desktop
+
+For a remote project, use [Desktop's SSH connection](https://learn.chatgpt.com/docs/remote-connections) and point Android at the same SSH user, Codex home and running app-server socket. Check `codex app-server daemon version` in the remote login. Multiple clients can join the same active turn through one server.
+
+A local Desktop chat may instead belong to a private stdio process. Sharing history alone does not share that live server. See [upstream attachment discussion](https://github.com/openai/codex/issues/25914) and [writer conflicts](https://github.com/openai/codex/issues/56357). For those chats, use Desktop's own paired remote access or release the writer before joining here. This app does not patch Desktop, change its transport or bypass locks.
 
 ## Rendering and storage
 

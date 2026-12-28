@@ -5,9 +5,9 @@ Android 15 (API 35) x86_64 emulator, Windows build host, JDK 17 and Codex 0.180.
 | Check | Preview coverage |
 | --- | --- |
 | Build | Debug, instrumentation and minified preview APKs. Preview about 4.3 MiB, verified with apksigner and installed on the emulator. Lint has warnings and no errors. |
-| JVM | 11 tests including Markdown and action parsing, document safety, digest reuse, pinning, path boundaries, loopback URLs, acknowledgements, project names, usage, writer errors and an opt-in live daemon read. |
+| JVM | 12 tests including account display and cache partitioning, Markdown and action parsing, document safety, digest reuse, pinning, path boundaries, loopback URLs, acknowledgements, project names, usage, writer errors and an opt-in live daemon read. |
 | Android UI | Local Markdown send, image tool expansion and collapse, image viewer, edit details, selection of a persistent running-turn default and one-shot override, offline HTML and Markdown in WebView, synthetic H.264 video and silent WAV sent through the sample composer and played with Media3. |
-| Windows | Read-only check on a running managed daemon. Separate disposable app-server and mock model for writes. A minified preview smoke test uses the actual Connect, New, Start session and Send controls and checks the reply. |
+| Windows | Read-only check on a running managed daemon. Separate disposable app-server and mock model for writes. A second independent Android SSH connection rejoins an active thread and steers the original turn. This tests shared server behavior without the Desktop application. A minified preview smoke test opens Host options to check account display, starts a new session, sends a message and checks the reply. |
 | Linux | Ubuntu under WSL with a native Linux Codex binary and disposable app-server. The Android client goes through a Windows-hosted AsyncSSH fixture and the Linux proxy. |
 | SSH integration | Keystore signing, rejection of an incorrect host key, SFTP upload, reuse, fetch, listing, loopback echo and app-server RPC. Both isolated hosts exercise starting a thread, queue operations, steer, rename, settings, goals, item paging, fork, archive, restore, resume and the app's joined chat flow. |
 | macOS | Same SSH exec and SFTP design. No macOS host tested. Check the noninteractive PATH and daemon account before use. |

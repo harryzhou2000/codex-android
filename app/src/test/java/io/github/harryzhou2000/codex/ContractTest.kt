@@ -9,6 +9,27 @@ import org.junit.rules.TemporaryFolder
 class ContractTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun accountDisplaysOnlyRelevantFieldsAndPreservesCacheScope() {
+        val profile = obj("type" to "chatgpt", "email" to "a@example.org", "planType" to "plus", "workspaceName" to "Studio")
+        val data = obj("userId" to "u", "account" to profile)
+        val account = RemoteAccount.from(data)
+        assertEquals("ChatGPT", account.provider)
+        assertEquals("a@example.org", account.email)
+        assertEquals("Studio", account.workspace)
+        assertEquals("Plus", account.plan)
+        assertEquals("u\u0000chatgpt\u0000a@example.org\u0000Studio".digest(), account.scope)
+        profile.put("planType", "pro")
+        assertEquals(account.scope, RemoteAccount.from(data).scope)
+        profile.put("workspaceName", "Another")
+        assertNotEquals(account.scope, RemoteAccount.from(data).scope)
+        profile.put("type", "apiKey")
+        val key = RemoteAccount.from(data)
+        assertEquals("API key", key.provider)
+        assertTrue(listOf(key.email, key.workspace, key.plan).all { it.isEmpty() })
+        assertEquals("Signed out", RemoteAccount.from(obj("requiresOpenaiAuth" to true)).provider)
+        assertEquals("No account reported", RemoteAccount.from(Json()).provider)
+    }
+
     @Test fun formatInlineBothDirections() {
         val body = "**Overview**\n\n![Preview](chart.png)\n\n[Track](mix.wav)\n\n[Watch](vid.mp4)\n\n" +
             "```html\n<img src=\"code.png\">\n```\n\n|Time|Value|\n|---|---|\n|1|2|"

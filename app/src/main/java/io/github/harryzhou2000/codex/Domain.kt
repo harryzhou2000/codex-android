@@ -8,6 +8,32 @@ import java.util.Base64
 
 typealias Json = JSONObject
 
+/** Only retain display fields and the existing cache partition hash in memory. */
+class RemoteAccount private constructor(
+    val scope: String, val provider: String, val email: String, val workspace: String, val plan: String
+) {
+    companion object {
+        fun from(data: Json): RemoteAccount {
+            val user = data.optJSONObject("account")
+            val type = user?.str("type")
+            val scope = listOf(data.str("userId"), type, user?.str("email"), user?.str("workspaceName"))
+                .joinToString("\u0000").digest()
+            val label = when (type) {
+                "apiKey" -> "API key"
+                "chatgpt" -> "ChatGPT"
+                "amazonBedrock" -> "Amazon Bedrock"
+                "gcp" -> "Google Cloud"
+                null -> if (data.optBoolean("requiresOpenaiAuth")) "Signed out" else "No account reported"
+                else -> "Other provider"
+            }
+            val profile = user?.takeIf { type == "chatgpt" }
+            val plan = profile?.str("planType").orEmpty().takeUnless { it == "unknown" }.orEmpty()
+                .split('_').joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+            return RemoteAccount(scope, label, profile?.str("email").orEmpty(), profile?.str("workspaceName").orEmpty(), plan)
+        }
+    }
+}
+
 fun obj(vararg fields: Pair<String, Any?>): Json = Json().also { o ->
     fields.forEach { (k, v) -> if (v != null) o.put(k, v) }
 }

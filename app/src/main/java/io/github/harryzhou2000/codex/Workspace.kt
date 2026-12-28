@@ -14,12 +14,8 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import java.io.File
 
-private suspend fun Wire.accountScope(): String {
-    val data = call("account/read", obj("refreshToken" to false))
-    val user = data.optJSONObject("account")
-    return listOf(data.str("userId"), user?.str("type"), user?.str("email"), user?.str("workspaceName"))
-        .joinToString("\u0000").digest()
-}
+private suspend fun Wire.readAccount() =
+    RemoteAccount.from(call("account/read", obj("refreshToken" to false)))
 
 class Workspace(app: Application) : AndroidViewModel(app) {
     val keys = Keys(app)
@@ -100,9 +96,9 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                     if (offline) null else Remote(host) { keys.attach(it, host, password) }.also { remote = it }.connect()
                 }
                 val profile = host.id.digest()
-                val owner = if (result != null) remote!!.wire.accountScope() else ""
+                val owner = if (result != null) remote!!.wire.readAccount() else null
                 val scope = if (result != null) {
-                    listOf(host.user, host.address, host.port, host.fingerprint, result.str("codexHome"), owner).joinToString("\u0000").digest()
+                    listOf(host.user, host.address, host.port, host.fingerprint, result.str("codexHome"), owner?.scope).joinToString("\u0000").digest()
                         .also { prefs.edit().putString(profile, it).apply() }
                 } else prefs.getString(profile, "offline")!!
                 val vault = withContext(Dispatchers.IO) { Vault(storage.resolve(profile).resolve(scope)) }
@@ -171,8 +167,10 @@ data class Approval(val id: Any, val method: String, val params: Json)
 
 class SessionState(
     val app: Workspace, val host: Host, val remote: Remote?, val vault: Vault, val os: String,
-    private val account: String = ""
+    initialAccount: RemoteAccount? = null
 ) {
+    var account by mutableStateOf(initialAccount)
+        private set
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var online by mutableStateOf(remote != null)
     val demo = host.id == "demo"
@@ -244,10 +242,14 @@ class SessionState(
                             "thread/project/updated" -> index[id]?.let {
                                 remember(ThreadRow.from(Json(it.raw.toString()).put("projectId", p.opt("projectId"))))
                             }
-                            "account/updated" -> if (account.isNotEmpty() && remote.wire.accountScope() != account) {
-                                app.disconnect()
-                                app.notice = "Host account changed. Reconnect to open its separate local history."
-                                return@job
+                            "account/updated" -> if (account != null) {
+                                val next = remote.wire.readAccount()
+                                if (next.scope != account?.scope) {
+                                    app.disconnect()
+                                    app.notice = "Host account changed. Reconnect to open its separate local history."
+                                    return@job
+                                }
+                                account = next
                             }
                             "thread/status/changed" -> index[id]?.let {
                                 remember(ThreadRow.from(Json(it.raw.toString()).put("status", p.get("status"))))
