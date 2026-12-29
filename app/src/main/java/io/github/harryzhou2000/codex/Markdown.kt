@@ -202,7 +202,7 @@ private val headings = listOf(24 to 31, 21 to 28, 18 to 25, 17 to 24, 16 to 23, 
 
 @Composable private fun MarkdownTable(chat: Chat, table: Block.Table) {
     val border = colors.outlineVariant
-    val bg = colors.onSurface.copy(alpha = .052f)
+    val bg = colors.surfaceContainerHigh
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
     BoxWithConstraints(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
@@ -224,7 +224,7 @@ private val headings = listOf(24 to 31, 21 to 28, 18 to 25, 17 to 24, 16 to 23, 
             val slack = (maxWidth - natural.fold(0.dp, Dp::plus)).coerceAtLeast(0.dp)
             natural.map { it + slack / count.coerceAtLeast(1) }
         }
-        Column(Modifier.horizontalScroll(rememberScrollState())) {
+        Column(Modifier.horizontalScroll(rememberScrollState(), overscrollEffect = rememberEdge(true))) {
             table.rows.forEachIndexed { i, cells ->
                 if (i > 0) HorizontalDivider(Modifier.width(widths.fold(0.dp, Dp::plus)), color = border)
                 Row(if (i == 0) Modifier.background(bg) else Modifier) {
@@ -254,10 +254,10 @@ private val headings = listOf(24 to 31, 21 to 28, 18 to 25, 17 to 24, 16 to 23, 
     val source = remember(block.source, language, dark) { highlight(block.source, language, dark) }
     var copied by remember(block.source) { mutableStateOf(false) }
     if (copied) LaunchedEffect(Unit) { delay(1600); copied = false }
-    val tone = colors.onSurface.copy(alpha = .047f)
+    val tone = colors.surfaceContainer
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(tone)) {
         DisableSelection {
-            Line(Modifier.padding(start = 14.dp, end = 6.dp)) {
+            Line(Modifier.background(colors.surfaceContainerHigh).padding(start = 14.dp, end = 6.dp)) {
                 Text(block.lang.ifBlank { "Code" }, Modifier.weight(1f), color = colors.onSurfaceVariant,
                     style = cellStyle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (language in setOf("html", "md", "markdown")) TextButton({
@@ -276,7 +276,7 @@ private val headings = listOf(24 to 31, 21 to 28, 18 to 25, 17 to 24, 16 to 23, 
             }
         }
         HorizontalDivider(color = colors.outlineVariant)
-        Text(source, Modifier.horizontalScroll(rememberScrollState()).padding(14.dp),
+        Text(source, Modifier.horizontalScroll(rememberScrollState(), overscrollEffect = rememberEdge(true)).padding(14.dp),
             fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 20.sp, letterSpacing = 0.sp)
     }
 }

@@ -174,7 +174,7 @@ class HistoryParser(private val vault: Vault) {
                     .filterNotNull().joinToString("\n").take(256_000))
             "fileChange" -> {
                 val changes = item.entries("changes")
-                msg("changes", "Edited ${changes.size} file(s)", changes.map { it.str("path") }).copy(
+                msg("changes", if (changes.size == 1) "Edited 1 file" else "Edited ${changes.size} files", changes.map { it.str("path") }).copy(
                     delivery = item.str("status"), detail = changes.joinToString("\n\n") {
                         val kind = it.optJSONObject("kind")
                         "${kind?.str("type").orEmpty()} ${it.str("path")} ${kind?.str("move_path").orEmpty()}\n${it.str("diff")}"

@@ -155,7 +155,7 @@ def preview(tunnel, pin, clip):
         find("Pause video")
         find("Retry join")
         find("Back", True)
-        find("Ask Codex", True)
+        find("New session", True)
         find("Start session", True)
         find("editor", True)
         adb("shell", "input", "text", "Hello")

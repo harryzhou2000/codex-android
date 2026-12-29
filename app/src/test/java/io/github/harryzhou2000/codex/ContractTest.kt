@@ -9,6 +9,43 @@ import org.junit.rules.TemporaryFolder
 class ContractTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun toolAndStatusLabels() {
+        assertEquals("Run command", toolName("functions · exec_command"))
+        assertEquals("View image", toolName("mcp__tools__view_image"))
+        assertEquals("Read file", toolName("readFile"))
+        assertEquals("Extra high", effortLabel("xhigh"))
+        val edit = Message("id", "changes", emptyList(), links = listOf("app.kt"), delivery = "inProgress")
+        assertEquals("Running", edit.actionState)
+        assertEquals("Editing 1 file", edit.actionTitle())
+        val done = edit.copy(links = listOf("app.kt", "test.kt"), delivery = "completed")
+        assertEquals("Edited 2 files", done.actionTitle())
+        val failed = done.copy(delivery = "failed")
+        assertEquals("Failed", failed.actionState)
+        assertEquals("Edit 2 files", failed.actionTitle())
+        assertEquals("Canceled", done.copy(delivery = "cancelled").actionState)
+        assertEquals("Start subagent", Message("id", "agents", listOf(Part("spawnAgent"))).actionTitle())
+    }
+
+    @Test fun agesHandleBoundaryValuesAndBadTimestamps() {
+        assertEquals("Now", shortAge(90, 100))
+        assertEquals("1m", shortAge(40, 100))
+        assertEquals("2h", shortAge(2800, 10000))
+        assertEquals("1d", shortAge(100, 86500))
+        assertEquals("", shortAge(Long.MIN_VALUE))
+        assertEquals("", shortAge(Long.MAX_VALUE))
+    }
+
+    @Test fun remoteDisplayOrderIsIndependentOfConnectionAndRename() {
+        val a = Host("a", "work", 22, "me", "")
+        val b = a.copy(id = "b")
+        val c = a.copy(id = "c")
+        val saved = listOf(a, b).withProfile(a.copy(nickname = "Lab")).withProfile(c)
+        assertEquals(listOf("a", "b", "c"), saved.map { it.id })
+        assertEquals("Lab", saved.first().title)
+        assertEquals(listOf("b", "a", "c"), saved.orderedByIds(listOf("b", "removed", "b")).map { it.id })
+        assertEquals(saved, saved.orderedByIds(emptyList()))
+    }
+
     @Test fun onlyPreUpgradeDeviceProfilesAreEligibleForLegacyAuthentication() {
         val fresh = Host("id", "host", 22, "user", "pin")
         assertFalse(Host.from(fresh.json()).legacyDeviceKey)

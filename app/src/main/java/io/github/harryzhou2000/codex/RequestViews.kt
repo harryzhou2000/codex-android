@@ -1,6 +1,8 @@
 package io.github.harryzhou2000.codex
 
 import android.net.Uri
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -9,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,7 +52,7 @@ import org.json.JSONObject
             }
             if (inbox.pending.size > 1) Strip {
                 inbox.pending.forEachIndexed { i, other ->
-                    Action("${i + 1} · ${other.title}", other === req) { inbox.show(other) }
+                    Action("${i + 1} · ${other.title}", other === req, choice = true) { inbox.show(other) }
                 }
             }
             HorizontalDivider()
@@ -78,18 +81,22 @@ import org.json.JSONObject
     val choices = q.entries("options")
     val custom = choices.isEmpty() || request.other[id] == true
     key(id) {
+        if (questions.size > 1) LinearProgressIndicator(progress = { (index + 1f) / questions.size },
+            modifier = Modifier.fillMaxWidth(), trackColor = colors.surfaceContainerHigh)
         Sub(listOf("${index + 1} of ${questions.size}", q.str("header")).filter { it.isNotBlank() }.joinToString(" · "))
         Text(q.str("question"), fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
         choices.forEach { option ->
             val label = option.str("label")
             val selected = !custom && answer == label
+            val fill by animateColorAsState(if (selected) colors.primaryContainer else colors.surfaceContainer,
+                tween(140), label = "Answer")
             Surface({
                 request.other[id] = false
                 request.answers[id] = label
-            }, shape = RoundedCornerShape(14.dp),
-                color = if (selected) colors.primaryContainer else colors.surfaceContainer,
+            }, modifier = Modifier.semantics { this.selected = selected; role = Role.RadioButton },
+                shape = RoundedCornerShape(14.dp), color = fill, contentColor = colors.onSurface,
                 border = if (selected) BorderStroke(1.dp, colors.primary) else null) {
-                Line(Modifier.padding(end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+                Line(Modifier.heightIn(min = 48.dp).padding(end = 12.dp, top = 10.dp, bottom = 10.dp)) {
                     RadioButton(selected, null, Modifier.padding(horizontal = 12.dp))
                     Column {
                         Text(label, fontWeight = FontWeight.Medium)
@@ -103,7 +110,7 @@ import org.json.JSONObject
         if (custom) Field(answer, "Your answer", q.optBoolean("isSecret"), if (q.optBoolean("isSecret")) 1 else 4) {
             request.answers[id] = it
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End)) {
             if (index > 0) OutlinedButton({ request.page-- }) { Text("Back") }
             if (index < questions.lastIndex) Button({ request.page++ }, enabled = answer.isNotBlank()) { Text("Next") }
             else Button({ reply(request.answerResult()) },
@@ -112,7 +119,7 @@ import org.json.JSONObject
     }
 }
 
-@Composable private fun CodeBox(value: String) {
+@Composable internal fun CodeBox(value: String) {
     Surface(color = colors.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
         SelectionContainer {
             Text(value, Modifier.fillMaxWidth().heightIn(max = 230.dp).verticalScroll(rememberScrollState()).padding(12.dp),
@@ -140,12 +147,15 @@ import org.json.JSONObject
         CodeBox(permissions.accessSummary())
     }
     TextButton({ details = !details }) { Text(if (details) "Hide details" else "Request details") }
-    if (details) CodeBox(p.toString(2))
+    AnimatedVisibility(details, enter = expandVertically(tween(170)) + fadeIn(tween(120)),
+        exit = shrinkVertically(tween(140)) + fadeOut(tween(90))) { CodeBox(p.toString(2)) }
     if (req.decisions.isEmpty()) Sub("Review this request on the host. The offered decisions are unavailable here.")
     req.decisions.forEach { decision ->
         val act = { if (decision.confirm != null) confirm = decision else reply(decision.result) }
         if (decision.label in listOf("Allow once", "Allow for this turn"))
             Button(act, Modifier.fillMaxWidth()) { Text(decision.label) }
+        else if (decision.label == "Stop turn")
+            OutlinedButton(act, Modifier.fillMaxWidth()) { Text(decision.label, color = colors.error) }
         else OutlinedButton(act, Modifier.fillMaxWidth()) { Text(decision.label) }
     }
     confirm?.let { choice ->

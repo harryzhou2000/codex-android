@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -29,7 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.repeatOnLifecycle
@@ -41,7 +42,6 @@ import kotlinx.coroutines.withContext
 
 @Composable fun Conversation(chat: Chat, back: () -> Unit, browse: () -> Unit, options: () -> Unit) {
     val state = chat.state
-    var menu by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf("") }
     val timeline = remember(chat.messages, chat.expandedActions) { chat.messages.timeline(chat.expandedActions) }
     val list = rememberLazyListState(chat.firstVisible, chat.firstOffset)
@@ -77,67 +77,14 @@ import kotlinx.coroutines.withContext
         if (latest?.role == "user" && latest.client.isNotBlank() && latest.delivery.isNotBlank() ||
             atEnd && !list.isScrollInProgress) list.scrollToItem(0)
     }
-    Column(Modifier.fillMaxSize()) {
-        Line(Modifier.padding(horizontal = 4.dp)) {
-            Glyph(IconSet.ArrowBack, "Back", onClick = back)
-            Column(Modifier.weight(1f).clickable { panel = "Details" }.padding(vertical = 6.dp)) {
-                Text(chat.row.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (state.demo) "Local preview" else "${state.host.address}  /  ${state.project(chat.row)}",
-                    fontSize = 12.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
-            }
-            if (!state.demo) Glyph(IconSet.List, "Related chats") { panel = "Related chats" }
-            Box {
-                Glyph(IconSet.MoreVert, "Thread menu") { menu = true }
-                DropdownMenu(menu, { menu = false }, offset = DpOffset(0.dp, 4.dp)) {
-                    val items = buildList {
-                        add("Details")
-                        if (!state.demo) {
-                            add("Model & permissions")
-                            if (chat.writable && chat.active.isNotBlank()) add("Interrupt")
-                            add("Goal")
-                            add("Queue")
-                            if (state.online) {
-                                add("Refresh")
-                                add("Files")
-                                add("Rename")
-                                add("Fork")
-                                add(if (state.archived) "Restore" else "Archive")
-                                if (chat.joined) add("Leave session")
-                            }
-                        }
-                        add("Options")
-                    }
-                    items.forEach { label -> DropdownMenuItem({ Text(label) }, {
-                        menu = false
-                        when (label) {
-                            "Options" -> options()
-                            "Refresh" -> chat.refresh()
-                            "Files" -> browse()
-                            "Leave session" -> chat.detach()
-                            else -> panel = label
-                        }
-                    }) }
-                }
-            }
-        }
-        if (!state.demo) {
-            Strip {
-                Spacer(Modifier.width(6.dp))
-                Action(chat.id.takeLast(8)) { panel = "Details" }
-                Action(chat.usage?.label ?: "Context —") { panel = "Details" }
-                Action("Goal", chat.goal != null) { panel = "Goal" }
-                Action("Queue · ${chat.queue.size}") { panel = "Queue" }
-                Spacer(Modifier.width(6.dp))
-            }
-        }
-        HorizontalDivider()
-        if (chat.loading && !chat.following) LinearProgressIndicator(Modifier.fillMaxWidth())
+    Column(Modifier.fillMaxSize().enterPage()) {
+        ChatHeader(chat, back, browse, options) { panel = it }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!chat.loading && chat.messages.isEmpty()) Text("What should we work on?", Modifier.align(Alignment.Center),
                 fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
+            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true, overscrollEffect = rememberEdge(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(13.dp, Alignment.Top)) {
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Top)) {
                 items(timeline, key = { it.key }) { row ->
                     if (row.group == null) MessageRow(chat, row.message)
                     else ActionSummary(chat, row.group)
@@ -157,9 +104,15 @@ import kotlinx.coroutines.withContext
                 }
             }
         }
-        chat.activity?.let { label ->
-            Text(label, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                color = colors.onSurfaceVariant, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val activity = chat.activity
+        AnimatedVisibility(activity != null, enter = expandVertically(tween(150)) + fadeIn(tween(140)),
+            exit = shrinkVertically(tween(140)) + fadeOut(tween(90))) {
+            if (activity != null) Line(Modifier.padding(horizontal = 18.dp, vertical = 7.dp)) {
+                RunningIndicator()
+                Spacer(Modifier.width(8.dp))
+                Text(activity, color = colors.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
         }
         if (chat.writable && chat.active.isBlank()) chat.stoppedTurn?.let { stopped ->
             Line(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
@@ -188,8 +141,8 @@ import kotlinx.coroutines.withContext
 
 @Composable private fun ActionSummary(chat: Chat, group: List<Message>) {
     val expanded = group.any { it.timelineKey in chat.expandedActions }
-    val failed = group.count { it.delivery in setOf("failed", "declined", "cancelled") }
-    val running = group.any { it.delivery == "inProgress" }
+    val failed = group.count { it.failed }
+    val running = group.any { it.inProgress }
     val counts = group.groupingBy { it.role }.eachCount()
     val description = counts.entries.joinToString(" · ") { (kind, count) ->
         val label = when (kind) {
@@ -209,17 +162,20 @@ import kotlinx.coroutines.withContext
         }
         "$count $plural"
     }
-    Line(Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+    val fill by animateColorAsState(if (expanded) colors.surfaceContainerHigh else colors.surfaceContainer,
+        tween(150), label = "Action group")
+    Line(Modifier.clip(RoundedCornerShape(14.dp)).background(fill).clickable {
         chat.expandedActions = if (expanded) chat.expandedActions - group.map { it.timelineKey }.toSet()
             else chat.expandedActions + group.last().timelineKey
-    }.padding(vertical = 10.dp)) {
-        Disclosure(expanded, if (expanded) "Collapse actions" else "Expand actions")
+    }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp)) {
+        if (running && !expanded) RunningIndicator() else Icon(terminalIcon, null, Modifier.size(17.dp), colors.onSurfaceVariant)
         Text("${group.size} actions", fontSize = 14.sp, fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 6.dp))
-        Text(description, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
+            modifier = Modifier.padding(horizontal = 9.dp))
+        Text(description, Modifier.weight(1f), fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
             overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
         if (failed > 0) Text("$failed failed", color = colors.error, fontSize = 13.sp)
-        if (running) CircularProgressIndicator(Modifier.padding(start = 6.dp).size(14.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.width(6.dp))
+        Disclosure(expanded, if (expanded) "Collapse actions" else "Expand actions")
     }
 }
 
@@ -236,53 +192,85 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
     val action = message.isAction
     val context = LocalContext.current
     var expanded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    val first = message.parts.firstOrNull()
     if (action) {
-        Column {
-            Line(Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+        val canOpen = message.deferred || message.detail.isNotBlank() || message.links.isNotEmpty() ||
+            message.parts.any { it.ref.isNotBlank() || it.asset != null }
+        val icon = when (message.role) {
+            "command" -> terminalIcon
+            "image" -> photoIcon
+            "agents" -> branchIcon
+            "changes" -> fileIcon
+            "search" -> IconSet.Search
+            "summary" -> queueIcon
+            else -> IconSet.Build
+        }
+        val fill by animateColorAsState(if (expanded) colors.surfaceContainer else Color.Transparent,
+            tween(140), label = "Tool background")
+        Column(Modifier.clip(RoundedCornerShape(14.dp)).background(fill)) {
+            Line(Modifier.then(if (canOpen) Modifier.clickable {
                 expanded = !expanded
                 if (expanded) chat.expand(message)
-            }.padding(vertical = 9.dp)) {
-                Disclosure(expanded, if (expanded) "Collapse action" else "Expand action")
-                val label = when (message.role) {
-                    "image" -> "View image · ${first?.ref?.cleanName().orEmpty()}"
-                    "command" -> "Ran  ${message.text}"
-                    "tool" -> "Used  ${message.text}"
-                    "agents" -> "Agent · ${message.text}"
-                    "search" -> "Searched · ${message.text}"
-                    else -> message.text
+            } else Modifier).heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 7.dp)) {
+                Icon(icon, null, Modifier.size(17.dp), tint = if (message.failed) colors.error else colors.onSurfaceVariant)
+                Text(message.actionTitle(), Modifier.weight(1f).padding(horizontal = 9.dp),
+                    color = if (expanded) colors.onSurface else colors.onSurfaceVariant,
+                    fontFamily = if (message.role == "command") FontFamily.Monospace else FontFamily.Default,
+                    fontSize = if (message.role == "command") 13.sp else 14.sp, lineHeight = 20.sp,
+                    maxLines = if (expanded) 3 else 1, overflow = TextOverflow.Ellipsis)
+                when {
+                    message.inProgress -> RunningIndicator()
+                    message.actionState == "Done" -> Icon(IconSet.Check, "Done", Modifier.size(16.dp), colors.primary)
+                    message.actionState.isNotEmpty() -> Text(message.actionState, Modifier.widthIn(max = 98.dp),
+                        fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (message.failed) colors.error else colors.onSurfaceVariant)
                 }
-                Text(label, Modifier.weight(1f).padding(horizontal = 5.dp), color = colors.onSurfaceVariant,
-                    fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (message.delivery.isNotBlank()) Sub(message.delivery)
+                if (canOpen) {
+                    Spacer(Modifier.width(5.dp))
+                    Disclosure(expanded, if (expanded) "Collapse action" else "Expand action")
+                }
             }
             AnimatedVisibility(expanded,
                 enter = fadeIn(tween(150)) + expandVertically(tween(180), expandFrom = Alignment.Top),
                 exit = fadeOut(tween(100)) + shrinkVertically(tween(150), shrinkTowards = Alignment.Top)) {
-                Column {
+                Column(Modifier.padding(start = 9.dp, end = 9.dp, bottom = 9.dp)) {
+                    if (message.role == "tool" && message.text.isNotBlank()) Sub(message.text, Modifier.padding(5.dp))
                     if (message.role == "agents" || message.role == "changes") message.links.forEach { ref ->
                         TextButton({
                             if (message.role == "agents") state.enterId(ref)
                             else state.link(ref, chat.row.cwd, chat.id, force = state.online)
-                        }) { Text(ref, maxLines = 3, overflow = TextOverflow.Ellipsis) }
+                        }) {
+                            Icon(if (message.role == "agents") branchIcon else fileIcon, null, Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            val label = if (message.role == "agents") chat.relations.find { it.id == ref }?.title
+                                ?: "Open subagent · ${ref.takeLast(8)}"
+                            else ref.replace('\\', '/').removePrefix(chat.row.cwd.replace('\\', '/').trimEnd('/') + "/")
+                            Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     if (message.detail.isNotBlank()) {
-                        Surface(color = colors.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
+                        Surface(color = colors.surfaceContainerLow, shape = RoundedCornerShape(11.dp), contentColor = colors.onSurface) {
                             Column(Modifier.fillMaxWidth().padding(12.dp)) {
                                 SelectionContainer {
-                                    val text = if (message.role == "changes") androidx.compose.ui.text.buildAnnotatedString {
-                                        message.detail.lineSequence().take(4000).forEach { line ->
-                                            val start = length
-                                            appendLine(line)
-                                            if (line.startsWith("+") || line.startsWith("-")) addStyle(
-                                                androidx.compose.ui.text.SpanStyle(color = if (line.startsWith("+")) Color(0xff209764) else Color(0xffd85850)), start, length)
-                                        }
-                                    } else androidx.compose.ui.text.AnnotatedString(message.detail.take(64000))
-                                    Text(text, Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                                    val plus = if (colors.surface.luminance() < .5f) Color(0xff78d9a8) else Color(0xff116640)
+                                    val minus = colors.error
+                                    val text = remember(message.detail, plus, minus) {
+                                        if (message.role == "changes") androidx.compose.ui.text.buildAnnotatedString {
+                                            message.detail.lineSequence().take(4000).forEach { line ->
+                                                val start = length
+                                                appendLine(line)
+                                                if (line.startsWith("+") || line.startsWith("-")) addStyle(
+                                                    androidx.compose.ui.text.SpanStyle(color = if (line.startsWith("+")) plus else minus), start, length)
+                                            }
+                                        } else androidx.compose.ui.text.AnnotatedString(message.detail.take(64000))
+                                    }
+                                    Text(text, Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState(), overscrollEffect = rememberEdge()),
                                         fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp)
                                 }
-                                TextButton({ context.copyValue(message.detail) }) { Text("Copy details") }
+                                TextButton({ context.copyValue(message.detail) }) {
+                                    Icon(copyIcon, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(if (message.role == "changes") "Copy diff" else "Copy details")
+                                }
                                 val urls = remember(message.detail) {
                                     Regex("""https?://(?:localhost|127\.0\.0\.1|\[::1])(?::\d+)?(?:/[^\s<>"']*)?""")
                                         .findAll(message.detail).map { it.value }.distinct().take(5).toList()
@@ -301,8 +289,11 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
         }
         return
     }
+    val showMenu = message.text.isNotBlank() || state.online && message.turn.isNotEmpty() && message.turn != chat.active
+    val beside = user && showMenu && message.parts.none { it.asset != null || it.ref.isNotBlank() }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Column(Modifier.fillMaxWidth(if (user) .90f else 1f),
+        if (beside) MessageMenu(chat, message)
+        Column(if (beside) Modifier.weight(1f, fill = false) else Modifier.fillMaxWidth(if (user) .90f else 1f),
             horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
             val photos = if (user) message.parts.filter { it.isPhoto } else emptyList()
             if (photos.isNotEmpty()) {
@@ -320,27 +311,35 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
                 }
                 if (message.delivery.isNotEmpty()) Sub(message.delivery)
             }
-            Row(Modifier.align(if (user) Alignment.End else Alignment.Start)) {
-                if (!user && message.text.isNotBlank()) Icon(copyIcon, "Copy response",
-                    Modifier.size(30.dp).clip(CircleShape).clickable { context.copyValue(message.text) }.padding(7.dp),
-                    tint = colors.onSurfaceVariant)
-                Box {
-                    Icon(IconSet.MoreVert, "Message options", Modifier.size(30.dp).clip(CircleShape)
-                        .clickable { menu = true }.padding(6.dp), tint = colors.onSurfaceVariant)
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Copy Markdown") }, { context.copyValue(message.text); menu = false })
-                        if (message.text.isNotEmpty()) DropdownMenuItem({ Text("Open as document") }, {
-                            menu = false
-                            state.job {
-                                val file = withContext(Dispatchers.IO) { state.vault.document(message.text, "message.md") }
-                                state.show(file, chat.row.cwd + "/message.md", link = null)
-                            }
-                        })
-                        if (state.online && message.turn.isNotEmpty() && message.turn != chat.active)
-                            DropdownMenuItem({ Text("Fork through this turn") }, { menu = false; chat.manage("fork", message.turn) })
-                    }
+            if (showMenu && !beside) Row {
+                if (!user && message.text.isNotBlank()) IconButton({ context.copyValue(message.text) }) {
+                    Icon(copyIcon, "Copy response", Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                }
+                MessageMenu(chat, message)
+            }
+        }
+    }
+}
+
+@Composable private fun MessageMenu(chat: Chat, message: Message) {
+    val context = LocalContext.current
+    val state = chat.state
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        IconButton({ menu = true }, Modifier.size(48.dp)) {
+            Icon(IconSet.MoreVert, "Message options", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+        }
+        PopupMenu(menu, { menu = false }) {
+            if (message.text.isNotBlank()) MenuEntry("Copy Markdown", copyIcon) { context.copyValue(message.text); menu = false }
+            if (message.text.isNotBlank()) MenuEntry("Open as document", fileIcon) {
+                menu = false
+                state.job {
+                    val file = withContext(Dispatchers.IO) { state.vault.document(message.text, "message.md") }
+                    state.show(file, chat.row.cwd + "/message.md", link = null)
                 }
             }
+            if (state.online && message.turn.isNotEmpty() && message.turn != chat.active)
+                MenuEntry("Fork from here", branchIcon) { menu = false; chat.manage("fork", message.turn) }
         }
     }
 }
@@ -390,7 +389,18 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                 exit = shrinkVertically(tween(140)) + fadeOut(tween(90))) {
                 Strip {
                     chat.files.forEachIndexed { i, file ->
-                        Action("${file.name.take(20)}  ×", enabled = !chat.sending) { chat.removeFile(i) }
+                        Surface({ chat.removeFile(i) }, enabled = !chat.sending, shape = RoundedCornerShape(12.dp),
+                            color = colors.surfaceContainer, contentColor = colors.onSurface) {
+                            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp).clearAndSetSemantics {
+                                contentDescription = "Remove ${file.name}"
+                            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Icon(if (file.mime.startsWith("image/")) photoIcon else fileIcon, null,
+                                    Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                                Text(file.name, Modifier.widthIn(max = 165.dp), maxLines = 1, fontSize = 14.sp,
+                                    overflow = TextOverflow.Ellipsis)
+                                Icon(IconSet.Close, null, Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -399,33 +409,43 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                 textStyle = LocalTextStyle.current.copy(color = colors.onSurface, fontSize = 16.sp,
                     lineHeight = 24.sp, letterSpacing = 0.sp), enabled = !chat.sending, maxLines = 6,
                 cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
-                    if (chat.draft.isEmpty()) Text(if (chat.state.demo) "Write Markdown or add media…" else if (chat.queueOnly) "Queue a follow-up…" else "Ask a follow-up…", color = colors.onSurfaceVariant)
+                    if (chat.draft.isEmpty()) Text(when {
+                        state.demo -> "Write Markdown or add media…"
+                        chat.queueOnly -> "Queue a follow-up…"
+                        chat.messages.isEmpty() -> "Ask Codex…"
+                        else -> "Ask a follow-up…"
+                    }, color = colors.onSurfaceVariant)
                     inner()
                 })
             Line {
                 Box {
                     IconButton({ add = true }, Modifier.drawBehind { drawCircle(controlColor, 19.dp.toPx()) },
                         enabled = !chat.sending) { Icon(IconSet.Add, "Add files and options", Modifier.size(22.dp)) }
-                    DropdownMenu(add, { add = false }) {
-                        DropdownMenuItem({ Text("Photos and videos") }, {
+                    PopupMenu(add, { add = false }) {
+                        MenuEntry("Photos and videos", photoIcon) {
                             add = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest())
-                        })
-                        DropdownMenuItem({ Text("Audio and files") }, { add = false; picker.launch(arrayOf("*/*")) })
-                        HorizontalDivider()
-                        if (!state.demo) {
-                            DropdownMenuItem({ Text("Explore files") }, { add = false; browse() })
-                            DropdownMenuItem({ Text("Manage goal") }, { add = false; sheet("Goal") })
-                            DropdownMenuItem({ Text("View queue") }, { add = false; sheet("Queue") })
                         }
-                        DropdownMenuItem({ Text("Send settings") }, { add = false; options() })
+                        MenuEntry("Audio and files", fileIcon) { add = false; picker.launch(arrayOf("*/*")) }
+                        MenuRule()
+                        if (!state.demo) {
+                            MenuEntry("Project files", folderIcon) { add = false; browse() }
+                            MenuEntry("Manage goal", goalIcon) { add = false; sheet("Goal") }
+                            MenuEntry("Message queue", queueIcon) { add = false; sheet("Queue") }
+                            MenuRule()
+                        }
+                        MenuEntry("Send settings", IconSet.Settings) { add = false; options() }
                     }
                 }
                 if (state.demo) Sub("Local only", Modifier.weight(1f).padding(start = 9.dp))
                 else if (chat.queueOnly) {
-                    Column(Modifier.weight(1f)) {
-                        Sub(if (chat.locked) "Locked elsewhere" else "Queue only")
-                        Text(if (chat.locked) "Retry join" else "Join", color = colors.primary,
-                            modifier = Modifier.clickable(enabled = !chat.sending) { sheet("Join") }.padding(vertical = 4.dp))
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        if (chat.locked) Icon(IconSet.Lock, null, Modifier.size(15.dp), colors.onSurfaceVariant)
+                        Text(if (chat.locked) "Locked" else "Viewing", Modifier.weight(1f, false)
+                            .semantics { stateDescription = chat.badge }.padding(start = 5.dp),
+                            fontSize = 13.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TextButton({ sheet("Join") }, enabled = !chat.sending, contentPadding = PaddingValues(horizontal = 9.dp)) {
+                            Text(if (chat.locked) "Retry join" else "Join")
+                        }
                     }
                 } else {
                     val full = chat.permission.contains("full", true) || chat.permission.contains("danger", true)
@@ -434,33 +454,42 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                             "Permissions · ${chat.permission.ifBlank { "Unknown" }}",
                             tint = if (full) colors.error else colors.onSurfaceVariant)
                     }
-                    Row(Modifier.weight(1f).clip(CircleShape).clickable { sheet("Model & permissions") }
-                        .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(chat.model.ifBlank { "Model" }, Modifier.weight(1f, fill = false),
-                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                        Text("  " + chat.effort.ifBlank { "Default" }.replaceFirstChar { it.uppercase() },
-                            color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
-                        Icon(IconSet.ArrowDropDown, null, Modifier.size(18.dp))
-                    }
+                    ModelControl(chat, Modifier.weight(1f)) { sheet("Model & permissions") }
                 }
-                if (chat.queueOnly) {
-                    Button({ send("Queue") }, enabled = ready) { Text("Queue") }
-                } else if (canSteer && !ready && !chat.sending) {
-                    FilledIconButton({ sheet("Interrupt") }) { Icon(IconSet.Clear, "Stop active turn") }
+                if (chat.sending) {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(23.dp).semantics { contentDescription = "Sending message" },
+                            strokeWidth = 2.5.dp)
+                    }
+                } else if (chat.queueOnly) {
+                    Button({ send("Queue") }, enabled = ready, contentPadding = PaddingValues(horizontal = 17.dp)) {
+                        Text("Queue")
+                    }
+                } else if (canSteer && !ready) {
+                    FilledIconButton({ sheet("Interrupt") }, colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = colors.onSurface, contentColor = colors.surface)) {
+                        Icon(stopIcon, "Stop active turn")
+                    }
                 } else Box {
-                    Box(Modifier.size(46.dp).clip(CircleShape)
-                        .drawBehind { drawCircle(sendColor, 20.dp.toPx()) }
-                        .combinedClickable(enabled = ready, role = androidx.compose.ui.semantics.Role.Button,
+                    val showMode = running && ready
+                    Row(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+                        .combinedClickable(enabled = ready, role = Role.Button,
                             onLongClickLabel = if (running) "Choose Queue or Steer" else null,
                             onLongClick = if (running) ({ choosing = true }) else null,
-                            onClick = { if (available) send(intent) else choosing = true }),
-                        contentAlignment = Alignment.Center) {
-                        Icon(sendArrow, "$intent message",
-                            tint = if (ready) colors.onPrimary else colors.onSurfaceVariant)
+                            onClick = { if (available) send(intent) else choosing = true })
+                        .padding(4.dp).background(sendColor, CircleShape).animateContentSize(tween(145))
+                        .heightIn(min = 40.dp).padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (showMode) Text(intent, Modifier.padding(start = 3.dp, end = 4.dp), fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold, color = colors.onPrimary)
+                        Icon(if (showMode && !available) IconSet.ArrowDropDown else sendArrow, "$intent message",
+                            Modifier.size(20.dp), tint = if (ready) colors.onPrimary else colors.onSurfaceVariant)
                     }
-                    DropdownMenu(choosing, { choosing = false }) {
-                        DropdownMenuItem({ Text("Queue after turn") }, { send("Queue") }, enabled = canQueue)
-                        DropdownMenuItem({ Text("Steer current turn") }, { send("Steer") }, enabled = canSteer)
+                    PopupMenu(choosing, { choosing = false }) {
+                        MenuEntry("Queue after turn", queueIcon, canQueue,
+                            hint = if (canQueue) "Wait for this turn to finish" else "Queue unavailable on this host") { send("Queue") }
+                        MenuEntry("Steer current turn", sendArrow, canSteer,
+                            hint = if (canSteer) "Send input now" else "No turn available to steer") { send("Steer") }
                     }
                 }
             }
@@ -478,6 +507,26 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
             confirm = null
             if (target == chat.active) chat.submit(requested)
             else chat.state.app.notice = "Turn changed. Review the draft."
+        }
+    }
+}
+
+@Composable private fun ModelControl(chat: Chat, modifier: Modifier, open: () -> Unit) {
+    val model = chat.model.ifBlank { "Model" }
+    val effort = effortLabel(chat.effort.ifBlank { "Default" })
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(12.dp))
+        .clickable(role = Role.Button, onClickLabel = "Model and permissions", onClick = open)
+        .heightIn(min = 48.dp).padding(horizontal = 3.dp), contentAlignment = Alignment.CenterStart) {
+        val compact = maxWidth < ((model.length + effort.length) * 7 + 32).dp * androidx.compose.ui.platform.LocalDensity.current.fontScale
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.weight(1f, fill = false)) {
+                Text(model, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    fontSize = 14.sp, lineHeight = 18.sp)
+                if (compact) Text(effort, color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (!compact) Text(effort, color = colors.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
+            Icon(IconSet.ArrowDropDown, null, Modifier.size(18.dp))
         }
     }
 }

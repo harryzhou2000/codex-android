@@ -1,5 +1,6 @@
 package io.github.harryzhou2000.codex
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -8,6 +9,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,32 +41,48 @@ import kotlinx.coroutines.withContext
         RelatedChats(chat, close)
         return
     }
-    Panel(panel, close) {
+    val title = when (panel) {
+        "Details" -> "Session details"
+        "Queue" -> "Message queue"
+        "Interrupt" -> "Stop turn"
+        "Join" -> if (chat.locked) "Retry joining" else "Join this session"
+        else -> panel
+    }
+    Panel(title, close) {
         if (panel != "Details") Sub("${state.host.display} · ${chat.row.title.take(65)}")
         when (panel) {
             "Details" -> {
-                Sub("Thread ID")
-                Text(chat.id, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                Action("Copy thread ID") { context.copyValue(chat.id) }
-                Text(chat.badge)
-                Text(state.project(chat.row))
-                Sub(chat.row.cwd)
-                if (chat.active.isNotBlank()) Sub("Turn  ${chat.active}")
+                Text(chat.row.title, fontWeight = FontWeight.SemiBold)
+                Sub("${state.host.title} · ${state.project(chat.row)} · ${chat.badge}")
+                if (chat.row.cwd.isNotBlank()) Sub(chat.row.cwd)
+                HorizontalDivider()
                 Text("Context", fontWeight = FontWeight.SemiBold)
                 val u = chat.usage
-                if (u == null) Sub("Waiting for token usage")
+                if (u == null) Sub("Token usage will appear when the host reports it.")
                 else {
-                    if (u.window > 0) LinearProgressIndicator({ (u.used.toFloat() / u.window).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
-                    Text("${u.used} / ${u.window.takeIf { it > 0 } ?: "unknown"}  ·  ${u.label}")
-                    Sub("Cumulative usage  ${u.total} tokens")
+                    if (u.window > 0) {
+                        LinearProgressIndicator({ (u.used.toFloat() / u.window).coerceIn(0f, 1f) }, Modifier.fillMaxWidth(),
+                            trackColor = colors.surfaceContainerHigh)
+                        Text("${u.used} of ${u.window} tokens · ${u.label}")
+                    } else Text("${u.used} tokens in context")
+                    Sub("Session total · ${u.total} tokens")
                 }
-                Sub("${chat.row.provider} · ${chat.model} · ${chat.effort}")
+                val model = listOf(chat.row.provider, chat.model, effortLabel(chat.effort))
+                    .filter(String::isNotBlank).joinToString(" · ")
+                if (model.isNotBlank()) Sub(model)
                 if (chat.rerouted.isNotEmpty()) Sub("This turn was routed to ${chat.rerouted}")
-                Sub("Access  ${chat.permission.ifBlank { "Unknown" }}")
+                Sub("Access · ${chat.permission.ifBlank { "Unknown" }}")
+                HorizontalDivider()
+                Line {
+                    Text("Thread ID", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                    Action("Copy thread ID") { context.copyValue(chat.id) }
+                }
+                Text(chat.id, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                if (chat.active.isNotBlank()) Sub("Current turn · ${chat.active}")
             }
             "Join" -> {
-                Text("Join this session on the host? Resuming can dispatch queued messages or restart an active goal.")
-                if (chat.locked) Sub("A previous join found another writer. This will retry without removing any locks.")
+                Text("Joining lets you send messages and change settings. The host may start queued messages or resume an active goal.")
+                if (chat.locked) Sub("Another client has the session lock. Retrying keeps that lock in place.")
                 Button({ chat.join(); close() }) { Text("Join session") }
             }
             "Fork", "Restore", "Archive" -> {
@@ -118,17 +138,18 @@ import kotlinx.coroutines.withContext
         }
     }
     val groups = remember(chat.relations) { chat.relations.relatedGroups(chat.id) }
+    val now by sessionClock()
     val kinds = RelatedKind.entries.filter { it != RelatedKind.Other || it in groups }
     var choice by rememberSaveable(chat.id) { mutableStateOf<RelatedKind?>(null) }
     val selected = choice?.takeIf { it in kinds } ?: kinds.firstOrNull { it in groups } ?: kinds.first()
     val maxHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() * .76f }
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.padding(14.dp).widthIn(max = 540.dp).fillMaxWidth()
+        Surface(Modifier.padding(14.dp).enterPage().widthIn(max = 540.dp).fillMaxWidth()
             .heightIn(max = maxHeight),
             shape = RoundedCornerShape(24.dp), color = colors.surfaceContainerLow,
             contentColor = colors.onSurface, border = BorderStroke(1.dp, colors.outlineVariant)) {
             Column {
-                Line(Modifier.padding(start = 20.dp, end = 8.dp, top = 8.dp)) {
+                Line(Modifier.background(colors.surfaceContainer).padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
                     Title("Related chats", Modifier.weight(1f))
                     Glyph(IconSet.Close, "Close", onClick = close)
                 }
@@ -140,23 +161,24 @@ import kotlinx.coroutines.withContext
                         Action("$label · ${id.takeLast(8)}") { state.enterId(id); close() }
                     }
                 }
+                Spacer(Modifier.height(6.dp))
                 Strip {
                     Spacer(Modifier.width(9.dp))
                     kinds.forEach { kind ->
                         val count = groups[kind]?.size ?: 0
-                        Action(kind.label + if (loading) "" else "  $count", kind == selected) { choice = kind }
+                        Action(kind.label + if (loading) "" else "  $count", kind == selected, choice = true) { choice = kind }
                     }
                 }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
                 Crossfade(selected, Modifier.weight(1f, fill = false).animateContentSize(tween(180)),
                     animationSpec = tween(150), label = "Related group") { kind ->
                     val rows = groups[kind].orEmpty()
-                    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                    LazyColumn(Modifier.fillMaxWidth(), overscrollEffect = rememberEdge(), contentPadding = PaddingValues(vertical = 8.dp)) {
                         if (!loading && rows.isEmpty()) item {
                             Sub("No ${kind.label.lowercase()} here", Modifier.padding(20.dp))
                         }
                         items(rows, key = { it.id }) { row ->
-                            SessionLine(state, row, related = true) { state.enter(row, true); close() }
+                            SessionLine(state, row, now, related = true) { state.enter(row, true); close() }
                         }
                     }
                 }
@@ -179,10 +201,10 @@ import kotlinx.coroutines.withContext
     val selected = chat.models.firstOrNull { it.str("model") == model || it.str("id") == model }
     var picker by remember { mutableStateOf(false) }
     val enabled = chat.writable && chat.state.experimental
-    if (!enabled) Sub(if (!chat.joined) "Join to edit settings" else "Independent settings updates unavailable")
+    if (!enabled) Sub(if (!chat.joined) "Join to edit settings" else "This host cannot update session settings here.")
     Strip {
-        Action("Future turns", !current) { current = false }
-        if (target.isNotBlank()) Action("This turn", current) { current = true }
+        Action("Future turns", !current, choice = true) { current = false }
+        if (target.isNotBlank()) Action("This turn", current, choice = true) { current = true }
     }
     Sub("Model")
     Box {
@@ -202,34 +224,42 @@ import kotlinx.coroutines.withContext
     Sub("Reasoning effort")
     Strip {
         val efforts = selected?.entries("supportedReasoningEfforts").orEmpty()
-        if (efforts.isEmpty()) Text(effort.ifEmpty { "Default" })
+        if (efforts.isEmpty()) Text(effortLabel(effort.ifEmpty { "Default" }))
         efforts.forEach { entry ->
             val name = entry.str("reasoningEffort")
-            Action(name, name == effort, enabled) { effort = name }
+            Action(effortLabel(name), name == effort, enabled, choice = true) { effort = name }
         }
     }
     if (!current) {
         HorizontalDivider()
         Sub("Permission mode · ${chat.permission.ifBlank { "Unknown" }}")
         val sandbox = chat.settings.optJSONObject("sandboxPolicy") ?: chat.settings.optJSONObject("sandbox")
-        sandbox?.let { Sub(it.toString(2)) }
+        if (sandbox != null) {
+            var details by remember { mutableStateOf(false) }
+            TextButton({ details = !details }) { Text(if (details) "Hide sandbox details" else "Show sandbox details") }
+            AnimatedVisibility(details) { CodeBox(sandbox.toString(2)) }
+        }
         chat.profiles.forEach { p ->
             val name = p.str("id")
             val allowed = enabled && p.optBoolean("allowed")
-            Line(Modifier.clickable(enabled = allowed) { permission = name }) {
-                RadioButton(permission == name, { permission = name }, enabled = allowed)
+            Line(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(if (permission == name) colors.primaryContainer else colors.surfaceContainer)
+                .selectable(permission == name, enabled = allowed, role = Role.RadioButton) { permission = name }
+                .heightIn(min = 48.dp).padding(vertical = 8.dp, horizontal = 12.dp)) {
+                RadioButton(permission == name, null, enabled = allowed)
+                Spacer(Modifier.width(12.dp))
                 Column {
                     Text(name)
                     Sub(if (allowed) p.str("description") else "Unavailable")
                 }
             }
         }
-        Sub("Approval requests · ${oldPolicy.ifBlank { "Unknown" }}")
+        Sub("Approval requests · ${policyLabel(oldPolicy)}")
         Sub("Reviewer · ${chat.settings.str("approvalsReviewer", "Default")}")
         val allowed = chat.policy.optJSONArray("allowedApprovalPolicies")?.strings()
         Strip {
             listOf("untrusted", "on-request", "never").filter { allowed == null || it in allowed }.forEach {
-                Action(it, approval == it, enabled) { approval = it }
+                Action(policyLabel(it), approval == it, enabled, choice = true) { approval = it }
             }
         }
     }
@@ -242,9 +272,9 @@ import kotlinx.coroutines.withContext
         appendLine(if (current) "Current turn only" else "Future turns in this session")
         appendLine()
         if (change.has("model")) appendLine("${chat.model} → $model")
-        if (change.has("effort")) appendLine("${chat.effort} → $effort")
+        if (change.has("effort")) appendLine("Effort · ${effortLabel(chat.effort)} → ${effortLabel(effort)}")
         if (change.has("permissions")) appendLine("${chat.permission} → $permission")
-        if (change.has("approvalPolicy")) appendLine("$oldPolicy → $approval")
+        if (change.has("approvalPolicy")) appendLine("Approvals · ${policyLabel(oldPolicy)} → ${policyLabel(approval)}")
         if (change.has("permissions") || change.has("approvalPolicy")) append("This may grant more host access or reduce confirmation prompts.")
     }, "Apply", { confirm = false }) { chat.change(change, if (current) target else ""); close() }
 }
@@ -257,21 +287,35 @@ import kotlinx.coroutines.withContext
     val enabled = chat.writable && chat.goalError.isBlank()
     if (chat.goalError.isNotBlank()) Sub(chat.goalError)
     if (goal != null) {
-        Title(goal.str("status"))
+        Title(goal.str("status").words().ifBlank { "Goal status unavailable" })
+        val limit = goal.optLong("tokenBudget")
+        if (limit > 0) LinearProgressIndicator(progress = { (goal.optLong("tokensUsed").toFloat() / limit).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(), trackColor = colors.surfaceContainerHigh)
         Sub("${goal.optLong("tokensUsed")} tokens used · ${goal.optLong("timeUsedSeconds")} seconds")
     }
     Field(objective, "Objective", lines = 6) { objective = it }
     Field(budget, "Token budget (optional)") { budget = it.filter(Char::isDigit) }
+    if (budget.isNotBlank() && (budget.toLongOrNull() ?: 0L) < 1L)
+        Sub("Enter a positive token count or leave this field empty.", color = colors.error)
     Sub(if (!chat.writable) "Join this session to manage goals" else "An active goal can start work immediately.")
     Strip {
-        Action(if (goal == null) "Start" else "Save & activate", true, enabled && objective.isNotBlank()) { command = "active" }
+        Action(if (goal == null) "Start goal" else "Save & activate", true,
+            enabled && objective.isNotBlank() && (budget.isBlank() || (budget.toLongOrNull() ?: 0L) > 0)) { command = "active" }
         if (goal != null) {
-            Action("Pause", enabled = enabled) { command = "paused" }
+            Action("Pause", enabled = enabled && goal.str("status") == "active") { command = "paused" }
             Action("Complete", enabled = enabled) { command = "complete" }
             Action("Clear", enabled = enabled) { command = "clear" }
         }
     }
-    if (command.isNotBlank()) Confirm("Set goal · $command?", objective, "Confirm", { command = "" }) {
+    val action = when (command) {
+        "active" -> if (goal == null) "Start goal" else "Save and activate goal"
+        "paused" -> "Pause goal"
+        "complete" -> "Mark goal complete"
+        "clear" -> "Clear goal"
+        else -> ""
+    }
+    if (action.isNotBlank()) Confirm("$action?", if (command == "active") objective else goal?.str("objective").orEmpty(),
+        action, { command = "" }) {
         if (command == "active") chat.updateGoal(command, objective, budget.toLongOrNull())
         else chat.updateGoal(command)
         close()
@@ -280,8 +324,8 @@ import kotlinx.coroutines.withContext
 
 @Composable private fun QueuePanel(chat: Chat) {
     LaunchedEffect(Unit) { chat.loadQueue() }
-    if (!chat.state.queueEnabled) Sub("The daemon does not offer a queue.")
-    else if (chat.queue.isEmpty()) Sub("No queued submissions")
+    if (!chat.state.queueEnabled) Sub("This host does not support queued messages.")
+    else if (chat.queue.isEmpty()) Sub("No messages are waiting.")
     if (chat.queueOnly) Sub("Type in the chat and tap Queue. The host can run it as soon as the current turn ends. With no active client, it may wait until the session resumes.")
     chat.queue.forEachIndexed { i, item -> key(item.str("id")) {
         val parts = item.entries("input")
@@ -289,23 +333,27 @@ import kotlinx.coroutines.withContext
         var edit by remember { mutableStateOf(false) }
         var draft by remember(text) { mutableStateOf(text) }
         var confirm by remember { mutableStateOf("") }
-        Sub("Queued · ${i + 1}")
+        Sub(if (i == 0) "Next in queue" else "Message ${i + 1}")
         if (edit) {
             Field(draft, "Message", lines = 6) { draft = it }
-            Action("Save", true, draft.isNotBlank()) { chat.queueAction("update", item, draft); edit = false }
+            Strip {
+                Action("Save", true, draft.isNotBlank()) { chat.queueAction("update", item, draft); edit = false }
+                Action("Cancel") { draft = text; edit = false }
+            }
         } else {
             parts.forEach { input ->
                 val part by produceState<Part?>(null, input) { value = withContext(Dispatchers.IO) { chat.parser.content(input) } }
                 part?.let { if (it.text.isNotBlank()) Markdown(chat, it.text) else Embed(chat, it) }
             }
             if (chat.writable) Strip {
-                if (chat.active.isBlank()) Action("Run") { confirm = "start" }
-                if (i > 0) Action("Move first") { chat.queueAction("reorder", item) }
+                if (chat.active.isBlank()) Action("Send now") { confirm = "start" }
+                if (i > 0) Action("Move to top") { chat.queueAction("reorder", item) }
                 if (parts.all { it.str("type") == "text" }) Action("Edit") { edit = true }
                 Action("Remove") { confirm = "delete" }
             }
         }
-        if (confirm.isNotBlank()) Confirm("$confirm queued message?", text, "Confirm", { confirm = "" }) {
+        if (confirm.isNotBlank()) Confirm(if (confirm == "delete") "Remove queued message?" else "Send this message now?",
+            text.ifBlank { "Message with attachments" }, if (confirm == "delete") "Remove" else "Send", { confirm = "" }) {
             chat.queueAction(confirm, item); confirm = ""
         }
         HorizontalDivider()

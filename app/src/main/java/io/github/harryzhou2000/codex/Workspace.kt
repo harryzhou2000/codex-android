@@ -27,6 +27,23 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     var accent by mutableIntStateOf(prefs.getInt("accent", 0))
     var hosts by mutableStateOf(JSONArray(prefs.getString("hosts", "[]")).objects().map(Host::from))
     val keys = Keys(app, hosts)
+    private var remoteOrder by mutableStateOf(JSONArray(prefs.getString("remoteOrder", "[]")).strings())
+    val orderedHosts by derivedStateOf { hosts.orderedByIds(remoteOrder) }
+    val customOrder get() = orderedHosts != hosts
+    val remoteScroll = androidx.compose.foundation.lazy.LazyListState()
+
+    private fun saveOrder(ids: List<String>) {
+        remoteOrder = if (ids == hosts.map { it.id }) emptyList() else ids
+        prefs.edit().putString("remoteOrder", JSONArray(remoteOrder).toString()).apply()
+    }
+    fun resetRemoteOrder() = saveOrder(emptyList())
+    fun moveRemote(id: String, destination: Int) {
+        val ids = orderedHosts.map { it.id }.toMutableList()
+        val from = ids.indexOf(id)
+        if (from < 0 || destination !in ids.indices || from == destination) return
+        ids.add(destination, ids.removeAt(from))
+        saveOrder(ids)
+    }
     var cacheLimit by mutableLongStateOf(prefs.getLong("cacheLimit", DEFAULT_CACHE_BYTES))
         private set
     var cacheRevision by mutableIntStateOf(0)
@@ -46,7 +63,9 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     }
     var notice by mutableStateOf("")
     var pinCheck by mutableStateOf<Pair<Host, HostCheck>?>(null)
-    var pending by mutableStateOf(false)
+    var connecting by mutableStateOf<Host?>(null)
+        private set
+    val pending get() = connecting != null
     var session by mutableStateOf<SessionState?>(null)
     var linkPrompt by mutableStateOf("")
     var external by mutableStateOf("")
@@ -88,12 +107,13 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             if (prefs.getString("launchRemote", null) == host.id || !prefs.contains("launchRemote"))
                 edit.putString("launchRemote", "")
         }
-        hosts = listOf(host) + hosts.filterNot { it.id == host.id }
+        hosts = hosts.withProfile(host)
         edit.putString("hosts", JSONArray(hosts.map(Host::json)).toString()).apply()
     }
     fun forget(host: Host) {
         if (host.id == session?.host?.id) disconnect()
         hosts = hosts.filterNot { it.id == host.id }
+        if (host.id in remoteOrder) saveOrder(remoteOrder - host.id)
         prefs.edit().remove(host.id.digest()).remove("send/${host.id}")
             .putString("hosts", JSONArray(hosts.map(Host::json)).toString()).apply()
         task {
@@ -128,7 +148,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     }
     fun open(host: Host, password: ByteArray = byteArrayOf(), offline: Boolean = false) {
         disconnect()
-        pending = true
+        connecting = host
         connectionJob = task {
             var remote: Remote? = null
             try {
@@ -152,7 +172,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             } catch (e: HostCheck) {
                 pinCheck = host to e
             } finally {
-                pending = false
+                if (isActive) connecting = null
                 password.fill(0)
                 remote?.let { r -> withContext(NonCancellable + Dispatchers.IO) { r.close() } }
             }
@@ -168,7 +188,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         external = ""
         session?.close()
         session = null
-        pending = false
+        connecting = null
     }
     fun sample() {
         disconnect()
@@ -592,9 +612,12 @@ class SessionState(
         }
     }
 
+    var lastSearch = ""
+        private set
     fun refresh(more: Boolean = false) {
         val serial = ++request
         val term = search.trim()
+        lastSearch = term
         if (!online) {
             rows = index.values.filter { it.title.contains(term, true) || project(it).contains(term, true) ||
                 it.cwd.contains(term, true) || it.preview.contains(term, true) }
@@ -643,6 +666,7 @@ class SessionState(
         try {
             val result = wire.call("thread/start", obj("cwd" to cwd.ifBlank { null }, "projectId" to projectId.ifBlank { null }))
             enter(ThreadRow.from(result.getJSONObject("thread")), joined = result, fresh = true)
+            refresh()
         } finally { creating = false }
     }
 

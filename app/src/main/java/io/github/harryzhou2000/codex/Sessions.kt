@@ -5,7 +5,11 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -54,9 +58,9 @@ import androidx.compose.ui.unit.sp
             Box {
                 var copy by remember(link) { mutableStateOf(false) }
                 TextButton({ copy = true }) { Text("Copy URL") }
-                DropdownMenu(copy, { copy = false }) {
-                    DropdownMenuItem({ Text("Copy phone URL") }, { context.copyValue(link); copy = false })
-                    DropdownMenuItem({ Text("Copy original link") }, { context.copyValue(target.url.toString()); copy = false })
+                PopupMenu(copy, { copy = false }) {
+                    MenuEntry("Copy phone URL", copyIcon) { context.copyValue(link); copy = false }
+                    MenuEntry("Copy original link", copyIcon) { context.copyValue(target.url.toString()); copy = false }
                 }
             }
             Glyph(IconSet.Close, "Stop forwarding") { state.stopRelay() }
@@ -68,13 +72,13 @@ import androidx.compose.ui.unit.sp
     } else SessionHome(state.app, state, options, ::openFiles)
 }
 
-@Composable fun Search(value: String, label: String, edit: (String) -> Unit) {
+@Composable fun Search(value: String, label: String, modifier: Modifier = Modifier, edit: (String) -> Unit) {
     Line(Modifier.clip(CircleShape).background(colors.surfaceContainer).padding(horizontal = 16.dp).height(46.dp)) {
         Icon(IconSet.Search, null, Modifier.size(20.dp), colors.onSurfaceVariant)
-        BasicTextField(value, edit, Modifier.weight(1f).padding(horizontal = 10.dp), singleLine = true,
+        BasicTextField(value, edit, modifier.weight(1f).padding(horizontal = 10.dp), singleLine = true,
             textStyle = LocalTextStyle.current.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
             decorationBox = { inner -> if (value.isBlank()) Text(label, color = colors.onSurfaceVariant, fontSize = 15.sp); inner() })
-        if (value.isNotBlank()) Glyph(IconSet.Clear, "Clear") { edit("") }
+        if (value.isNotEmpty()) Glyph(IconSet.Clear, "Clear search") { edit("") }
     }
 }
 
@@ -105,14 +109,15 @@ fun Long.pretty() = when {
     }
     BackHandler { up() }
     LaunchedEffect(root, state.online) { navigate(current) }
-    Column(Modifier.fillMaxSize()) {
-        Line(Modifier.padding(horizontal = 6.dp)) {
-            Glyph(IconSet.ArrowBack, "Up") { up() }
+    Column(Modifier.fillMaxSize().enterPage()) {
+        Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 6.dp, vertical = 6.dp)) {
+            Glyph(Icons.AutoMirrored.Filled.ArrowBack, if (current == root) "Back" else "Parent folder") { up() }
             Column(Modifier.weight(1f)) {
                 Title(project?.let(state::project) ?: "Files")
-                Sub(state.host.display)
+                Text(state.host.title, color = colors.onSurfaceVariant, fontSize = 13.sp, lineHeight = 18.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (root != null && current != root) Action("Root") { navigate(root) }
+            if (root != null && current != root) Glyph(folderIcon, "Go to root folder", state.online) { navigate(root) }
             if (root != null) Glyph(IconSet.Refresh, "Reload directory", state.online) { navigate(current) }
             Glyph(IconSet.Close, "Exit files", onClick = close)
         }
@@ -124,27 +129,44 @@ fun Long.pretty() = when {
                 }
                 return
             }
-            Sub(if (allowed == null) "Set an absolute readable directory in the host profile to browse via SFTP."
-                else "Project outside the readable directory. Check the host profile for ${project?.cwd}.", Modifier.padding(20.dp))
+            Sub(when {
+                !state.online -> "Reconnect to browse remote files."
+                allowed == null -> "Open Files from a session, or choose a readable folder in the remote settings."
+                else -> "This project is outside the readable folder. Check access to ${project?.cwd} in the remote settings."
+            }, Modifier.padding(20.dp))
             return
         }
-        Column(Modifier.padding(16.dp)) {
-            Sub(RemotePath.native(current), Modifier.padding(bottom = 12.dp))
-            Search(query, "Filter this directory") { query = it }
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            val context = LocalContext.current
+            Line(Modifier.clickable(onClickLabel = "Copy folder path") { context.copyValue(RemotePath.native(current)) }
+                .heightIn(min = 48.dp)) {
+                Sub(RemotePath.native(current), Modifier.weight(1f))
+                Icon(copyIcon, null, Modifier.padding(start = 8.dp).size(16.dp), colors.onSurfaceVariant)
+            }
+            Search(query, "Filter this folder") { query = it }
         }
+        if (!state.online) Sub("Reconnect to browse folders. Cached files can still open.", Modifier.padding(horizontal = 20.dp))
         if (state.folder != current) return
         if (state.directoryBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(state.entries.filter { it.path.cleanName().contains(query, true) }, key = { it.path }) { file ->
-                Line(Modifier.clickable {
+        val entries = remember(state.entries, query) { state.entries.filter { it.path.cleanName().contains(query, true) } }
+        val scroll = rememberLazyListState()
+        LaunchedEffect(current, query) { scroll.scrollToItem(0) }
+        LazyColumn(Modifier.fillMaxSize(), state = scroll, overscrollEffect = rememberEdge(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+            if (entries.isEmpty() && !state.directoryBusy) item {
+                Sub(if (query.isEmpty()) "This folder is empty." else "No matching files or folders.", Modifier.padding(16.dp))
+            }
+            items(entries, key = { it.path }) { file ->
+                Line(Modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = !file.folder || state.online) {
                     if (file.folder) navigate(file.path)
                     else state.link(android.net.Uri.encode(file.path, "/:"), root, force = state.online)
-                }.padding(horizontal = 18.dp, vertical = 12.dp)) {
-                    Icon(if (file.folder) IconSet.KeyboardArrowRight else IconSet.List, null,
-                        Modifier.size(20.dp), if (file.folder) colors.primary else colors.onSurfaceVariant)
+                }.heightIn(min = 50.dp).padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    Icon(if (file.folder) folderIcon else fileIcon, if (file.folder) "Folder" else "File",
+                        Modifier.size(20.dp), if (file.folder && state.online) colors.primary else colors.onSurfaceVariant)
                     Text(file.path.substringAfterLast('/'), Modifier.weight(1f).padding(horizontal = 10.dp),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (!file.folder) Sub(file.size.pretty())
+                    if (file.folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+                    else Sub(file.size.pretty())
                 }
             }
             if (state.entries.size == 5000) item { Sub("Showing the first 5,000 entries.") }

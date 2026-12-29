@@ -15,6 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -28,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -78,7 +82,7 @@ val tones = listOf(0xff12745b, 0xff245fbe, 0xff7a4cb1, 0xffb04133, 0xff815619)
 val IconSet = Icons.Filled
 fun Context.copyValue(value: String) {
     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Codex Remote", value))
-    Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+    if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
 }
 fun Context.openUrl(link: String) {
     val uri = Uri.parse(link).normalizeScheme()
@@ -100,16 +104,8 @@ fun Context.openUrl(link: String) {
 @Composable fun Line(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, content = content)
 }
-@Composable fun Action(label: String, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
-    Surface(onClick, enabled = enabled, shape = CircleShape,
-        color = if (selected) colors.primary else colors.surfaceContainer,
-        contentColor = when { !enabled -> colors.onSurfaceVariant.copy(alpha = .5f); selected -> colors.onPrimary; else -> colors.onSurface }) {
-        Text(label, Modifier.padding(horizontal = 14.dp, vertical = 9.dp), fontSize = 13.sp,
-            lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-    }
-}
 @Composable fun Strip(content: @Composable RowScope.() -> Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState(), overscrollEffect = rememberEdge(true)).padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 }
 @Composable fun Field(value: String, label: String, secret: Boolean = false, lines: Int = 1, edit: (String) -> Unit) {
@@ -124,13 +120,18 @@ fun Context.openUrl(link: String) {
                       content: @Composable ColumnScope.() -> Unit) {
     val policy = if (secure) androidx.compose.ui.window.SecureFlagPolicy.SecureOn else androidx.compose.ui.window.SecureFlagPolicy.Inherit
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = policy)) {
-        Surface(Modifier.imePadding().padding(14.dp).widthIn(max = 540.dp).fillMaxWidth().heightIn(max = 720.dp),
+        Surface(Modifier.imePadding().padding(14.dp).enterPage().widthIn(max = 540.dp).fillMaxWidth().heightIn(max = 720.dp),
             shape = RoundedCornerShape(24.dp), color = colors.surfaceContainerLow,
             contentColor = colors.onSurface, border = BorderStroke(1.dp, colors.outlineVariant)) {
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-                Line { Title(title, Modifier.weight(1f)); Glyph(IconSet.Close, "Close", onClick = close) }
+            Column {
+                Line(Modifier.background(colors.surfaceContainer).padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
+                    Title(title, Modifier.weight(1f).semantics { heading() })
+                    Glyph(IconSet.Close, "Close", onClick = close)
+                }
+                HorizontalDivider()
                 key(page) {
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState(), overscrollEffect = rememberEdge())
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
                 }
             }
@@ -142,7 +143,7 @@ fun Context.openUrl(link: String) {
                         link: String? = null, accept: () -> Unit) {
     val context = LocalContext.current
     AlertDialog(onDismissRequest = close, title = { Text(title) }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
+        Column(Modifier.verticalScroll(rememberScrollState(), overscrollEffect = rememberEdge())) {
             Text(message)
             if (link != null) TextButton({ context.copyValue(link) }) { Text("Copy link") }
         } },
@@ -154,26 +155,39 @@ fun Context.openUrl(link: String) {
     val dark = isSystemInDarkTheme()
     val tint = if (app.accent < 0) Color(app.accent) else Color(tones.getOrElse(app.accent) { tones.first() })
     val base = if (dark) darkColorScheme() else lightColorScheme()
-    val bg = if (dark) Color(0xff080808) else Color.White
-    val fg = if (dark) Color(0xffeeeeee) else Color(0xff1e1f21)
-    val muted = if (dark) Color(0xffb4b4b4) else Color(0xff67696e)
-    val panel = if (dark) Color(0xff272729) else Color(0xfff3f4f5)
-    var primary = tint
-    repeat(5) {
-        val contrast = androidx.core.graphics.ColorUtils.calculateContrast(
-            primary.toArgb(), bg.toArgb())
-        if (contrast < 4.5) primary = androidx.compose.ui.graphics.lerp(primary, fg, .22f)
+    val bg = if (dark) Color(0xff101114) else Color(0xfffcfcfd)
+    val fg = if (dark) Color(0xfff2f3f6) else Color(0xff191c22)
+    val muted = if (dark) Color(0xffb1b5bf) else Color(0xff606571)
+    val raised = if (dark) Color(0xff1c1e23) else Color.White
+    val panel = if (dark) Color(0xff24272e) else Color(0xfff2f4f7)
+    val control = if (dark) Color(0xff2e3139) else Color(0xffe9edf2)
+    val ink = remember(tint, dark) {
+        var result = tint
+        // The same custom accent must remain legible on the page and on controls.
+        repeat(12) {
+            if (androidx.core.graphics.ColorUtils.calculateContrast(result.toArgb(), control.toArgb()) < 4.8)
+                result = androidx.compose.ui.graphics.lerp(result, fg, .12f)
+        }
+        result
     }
+    val primary by animateColorAsState(ink, tween(180), label = "Accent")
+    val tintSurface = androidx.compose.ui.graphics.lerp(bg, primary, if (dark) .18f else .095f)
     val context = LocalContext.current
-    MaterialTheme(colorScheme = base.copy(background = bg, surface = bg, surfaceContainer = panel,
-        surfaceContainerLow = if (dark) Color(0xff171719) else bg, surfaceContainerHigh = panel,
-        surfaceVariant = panel, onSurface = fg, onBackground = fg, onSurfaceVariant = muted, onPrimaryContainer = fg,
-        outline = muted.copy(alpha = .55f), outlineVariant = muted.copy(alpha = .17f), primary = primary,
-        secondary = primary, onPrimary = bg, surfaceTint = primary, primaryContainer = primary.copy(alpha = .12f))) {
+    val type = remember { Typography(bodyLarge = androidx.compose.ui.text.TextStyle(fontSize = 16.sp,
+        lineHeight = 23.sp, letterSpacing = 0.sp), bodyMedium = androidx.compose.ui.text.TextStyle(
+        fontSize = 14.sp, lineHeight = 20.sp, letterSpacing = 0.sp)) }
+    MaterialTheme(typography = type, colorScheme = base.copy(background = bg, surface = bg,
+        surfaceContainerLowest = if (dark) Color(0xff0d0f12) else Color(0xfff0f2f6),
+        surfaceContainerLow = raised, surfaceContainer = panel,
+        surfaceContainerHigh = control, surfaceContainerHighest = control, surfaceVariant = panel,
+        onSurface = fg, onBackground = fg, onSurfaceVariant = muted, onPrimaryContainer = primary,
+        outline = muted.copy(alpha = .6f), outlineVariant = muted.copy(alpha = .18f), primary = primary,
+        secondary = primary, onPrimary = bg, surfaceTint = primary, primaryContainer = tintSurface,
+        secondaryContainer = tintSurface, onSecondaryContainer = primary)) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().imePadding()) {
-                if (app.pending) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (app.transfer.isNotBlank()) Line(Modifier.padding(horizontal = 16.dp)) {
+                if (app.transfer.isNotBlank()) Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 16.dp)) {
+                    CircularProgressIndicator(Modifier.padding(end = 10.dp).size(16.dp), strokeWidth = 2.dp)
                     Sub(app.transfer, Modifier.weight(1f))
                     TextButton(app::cancelTransfer) { Text("Cancel") }
                 }
@@ -238,16 +252,27 @@ fun Context.openUrl(link: String) {
     var custom by remember { mutableStateOf(false) }
     var value by remember { mutableStateOf("") }
     Sub("Accent color")
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        tones.forEachIndexed { i, tone ->
-            Box(Modifier.size(38.dp).clip(CircleShape).background(Color(tone)).clickable { app.chooseColor(i) },
-                contentAlignment = Alignment.Center) {
-                if (app.accent == i) Icon(IconSet.Check, "Selected", tint = Color.White)
+    val choices = listOf("Jade", "Blue", "Violet", "Coral", "Ochre")
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState(), overscrollEffect = rememberEdge(true)),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        for (i in 0..tones.size) {
+            val isCustom = i == tones.size
+            val current = if (isCustom) app.accent < 0 else app.accent == i
+            val sample = if (isCustom) {
+                if (current) colors.primary else colors.surfaceContainerHigh
+            } else Color(tones[i])
+            Box(Modifier.size(48.dp).clip(CircleShape).semantics {
+                contentDescription = choices.getOrNull(i) ?: "Custom color"
+                selected = current
+            }.clickable { if (isCustom) custom = true else app.chooseColor(i) }, contentAlignment = Alignment.Center) {
+                if (current) Box(Modifier.size(44.dp).border(2.dp, colors.primary, CircleShape))
+                Box(Modifier.size(35.dp).background(sample, CircleShape), contentAlignment = Alignment.Center) {
+                    if (current || isCustom) Icon(if (isCustom) IconSet.Add else IconSet.Check, null,
+                        Modifier.size(20.dp), tint = if (isCustom) {
+                            if (current) colors.onPrimary else colors.onSurface
+                        } else Color.White)
+                }
             }
-        }
-        Box(Modifier.size(38.dp).clip(CircleShape).background(if (app.accent < 0) colors.primary else colors.surfaceContainer)
-            .clickable { custom = true }, contentAlignment = Alignment.Center) {
-            Icon(IconSet.Add, "Custom color", tint = if (app.accent < 0) colors.onPrimary else colors.onSurface)
         }
     }
     if (custom) Panel("Custom accent", { custom = false }) {
@@ -277,28 +302,42 @@ fun Context.openUrl(link: String) {
     var imported by remember { mutableStateOf(original.imported) }
     var secret by remember { mutableStateOf("") }
     var reset by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(read.isNotBlank() || upload.isNotBlank() || command != "codex") }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { app.importKey(original.id, it) { imported = true } }
     }
-    Panel("SSH connection", close, secure = imported) {
+    Panel(if (original.address.isBlank()) "Add remote" else "Edit remote", close, secure = imported) {
         Field(nickname, "Remote name (optional)") { nickname = it }
-        Field(address, "Host or IP") { address = it.trim() }
-        Field(port, "Port") { port = it.filter(Char::isDigit) }
+        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Box(Modifier.weight(1f)) { Field(address, "Host or IP") { address = it.trim() } }
+            Box(Modifier.width(94.dp)) { Field(port, "Port") { port = it.filter(Char::isDigit) } }
+        }
         Field(user, "Username") { user = it }
-        Sub("Authentication")
+        HorizontalDivider()
+        Text("Authentication", fontWeight = FontWeight.SemiBold)
         Strip {
-            Action("Device key", !imported) { imported = false }
-            Action("Import key", imported) { picker.launch(arrayOf("*/*")) }
+            Action("Device key", !imported, choice = true) { imported = false }
+            Action("Import key", imported, choice = true) { picker.launch(arrayOf("*/*")) }
         }
         if (imported) {
             Field(secret, "Key passphrase (never saved)", secret = true) { secret = it }
             Sub("Imported key bytes are encrypted using Android Keystore.")
         } else DeviceKeyInfo(app)
-        Field(read, "Readable directory on host (optional)") { read = it }
-        Field(upload, "Upload folder override (optional)") { upload = it }
-        Sub("Leave both blank to read project files and create $UPLOAD_FOLDER inside the remote Codex home on first upload. Overrides use absolute paths.")
-        Field(command, "Codex executable on host") { command = it }
-        Sub("If SSH cannot find codex, the app also tries ~/.local/bin/codex. Enter an absolute path to override.")
+        Line(Modifier.clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainer)
+            .clickable { advanced = !advanced }.padding(13.dp)) {
+            Text("Folders and Codex executable", Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Icon(if (advanced) IconSet.KeyboardArrowUp else IconSet.KeyboardArrowDown,
+                if (advanced) "Collapse" else "Expand", Modifier.size(20.dp))
+        }
+        AnimatedVisibility(advanced) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Field(read, "Readable directory on host (optional)") { read = it }
+                Field(upload, "Upload folder override (optional)") { upload = it }
+                Sub("Leave both blank to read project files and create $UPLOAD_FOLDER inside the remote Codex home on first upload. Overrides use absolute paths.")
+                Field(command, "Codex executable on host") { command = it }
+                Sub("If SSH cannot find codex, the app also tries ~/.local/bin/codex. Enter an absolute path to override.")
+            }
+        }
         if (original.fingerprint.isNotBlank()) {
             Sub(original.fingerprint)
             Line { Checkbox(reset, { reset = it }); Sub("Verify a replacement host key") }

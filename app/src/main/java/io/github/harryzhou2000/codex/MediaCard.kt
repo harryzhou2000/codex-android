@@ -159,7 +159,8 @@ private fun Long.clockLabel(): String {
     }
     val label = (if (playing) "Pause " else "Play ") + if (video) "video" else "audio"
     val width = if (expanded) Modifier.fillMaxWidth() else Modifier.widthIn(max = if (video) 268.dp else 310.dp)
-    Surface(width, shape = RoundedCornerShape(14.dp), color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
+    Surface(width, shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerLow,
+        contentColor = colors.onSurface, border = BorderStroke(1.dp, colors.outlineVariant)) {
         Column {
             if (video) {
                 val aspect = frame?.let { it.width.toFloat() / it.height } ?: (16f / 9f)
@@ -196,20 +197,20 @@ private fun Long.clockLabel(): String {
                             color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 14.sp)
                     }
                 }
-                IconButton(::toggle, modifier = Modifier.size(42.dp)) {
+                IconButton(::toggle) {
                     Icon(if (playing) pauseIcon else IconSet.PlayArrow, label, Modifier.size(22.dp))
                 }
                 if (video) {
                     Text(title, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (!expanded) {
-                    IconButton(download, modifier = Modifier.size(42.dp)) {
+                    IconButton(download) {
                         Icon(downloadIcon, "Download file", Modifier.size(19.dp))
                     }
                     IconButton({
                         if (player != null && asset != null) positions[asset.digest] = player.currentPosition
                         expand(playing)
-                    }, modifier = Modifier.size(42.dp)) {
+                    }) {
                         Icon(expandIcon, "Expand file", Modifier.size(19.dp))
                     }
                 }

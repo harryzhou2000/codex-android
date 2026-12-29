@@ -64,6 +64,19 @@ data class Host(
     }
 }
 
+// Saved profiles stay in insertion order. A display preference can omit a
+// newly added profile or still contain the ID of a removed one.
+internal fun List<Host>.orderedByIds(ids: List<String>): List<Host> {
+    if (ids.isEmpty()) return this
+    val remaining = associateByTo(linkedMapOf()) { it.id }
+    return ids.mapNotNull(remaining::remove) + remaining.values
+}
+
+internal fun List<Host>.withProfile(host: Host): List<Host> {
+    val index = indexOfFirst { it.id == host.id }
+    return if (index < 0) this + host else toMutableList().apply { this[index] = host }
+}
+
 enum class RelatedKind(val label: String) { Agent("Subagents"), Side("Side chats"), Other("Attached threads") }
 
 val byRecency = compareByDescending<ThreadRow> { it.recent }
@@ -183,7 +196,27 @@ class Projects(val all: List<Project> = emptyList()) {
 enum class Order(val label: String, val key: String, val dir: String) {
     Recent("Recent", "recency_at", "desc"), Updated("Updated", "updated_at", "desc"),
     Created("Newest", "created_at", "desc"), Oldest("Oldest", "created_at", "asc"),
-    Name("Title", "updated_at", "desc")
+    Name("Title", "updated_at", "desc");
+    val description get() = when (this) {
+        Recent -> "Recent activity"
+        Updated -> "Last updated"
+        Created -> "Newest first"
+        Oldest -> "Oldest first"
+        Name -> "Title A–Z"
+    }
+}
+
+internal fun shortAge(seconds: Long, now: Long = System.currentTimeMillis() / 1000): String {
+    if (seconds !in 1..253402300799L) return ""
+    val elapsed = (now - seconds).coerceAtLeast(0)
+    return when {
+        elapsed < 60 -> "Now"
+        elapsed < 3600 -> "${elapsed / 60}m"
+        elapsed < 86400 -> "${elapsed / 3600}h"
+        elapsed < 604800 -> "${elapsed / 86400}d"
+        else -> java.time.Instant.ofEpochSecond(seconds).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern(if (elapsed < 31536000) "MMM d" else "MMM yy"))
+    }
 }
 
 data class Usage(val used: Long, val window: Long, val total: Long) {

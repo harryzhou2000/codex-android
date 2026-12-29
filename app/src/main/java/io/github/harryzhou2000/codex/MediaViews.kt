@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -234,18 +235,21 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     DisposableEffect(asset) { state.vault.hold(asset); onDispose { state.vault.release(asset) } }
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.safeDrawingPadding()) {
-                Line(Modifier.padding(horizontal = 6.dp)) {
+            Column(Modifier.safeDrawingPadding().enterPage()) {
+                Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 6.dp, vertical = 3.dp)) {
                     Glyph(IconSet.Close, "Close viewer", onClick = close)
                     Title(asset.name, Modifier.weight(1f))
                     if (doc) TextButton({ source = !source }) { Text(if (source) "Preview" else "Source") }
-                    Glyph(if (pinned) IconSet.Favorite else IconSet.FavoriteBorder, "Keep offline", !doc || dependencies != null || pinned) {
-                        pinned = !pinned
+                    IconToggleButton(pinned, { keep ->
+                        pinned = keep
                         if (doc) state.vault.savePage(asset, opened.origin, dependencies.orEmpty(), pinned)
                         else state.vault.pin(asset, pinned)
+                    }, enabled = !doc || dependencies != null || pinned) {
+                        Icon(if (pinned) IconSet.Favorite else IconSet.FavoriteBorder, "Keep offline", Modifier.size(22.dp))
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Box(Modifier.weight(1f).fillMaxWidth().clip(androidx.compose.ui.graphics.RectangleShape),
+                    contentAlignment = Alignment.Center) {
                     if (file == null) Text("File no longer cached")
                     else when {
                         asset.mime.startsWith("image/") -> Picture(file, asset.name, true, Modifier.fillMaxSize())
@@ -262,15 +266,19 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
                                 }
                             }
                             else androidx.compose.foundation.text.selection.SelectionContainer {
-                                Text(text.take(300000), Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+                                Text(text.take(300000), Modifier.fillMaxSize()
+                                    .verticalScroll(rememberScrollState(), overscrollEffect = rememberEdge()).padding(14.dp),
                                     fontFamily = FontFamily.Monospace, fontSize = 13.sp)
                             }
                         }
                     }
                 }
-                Line(Modifier.padding(horizontal = 12.dp)) {
-                    Sub("${asset.size.pretty()} · SHA-256 ${asset.digest.take(12)}…",
-                        Modifier.weight(1f).clickable { context.copyValue(asset.digest) })
+                Line(Modifier.background(colors.surfaceContainer).padding(start = 14.dp, end = 5.dp, top = 4.dp, bottom = 4.dp)) {
+                    Column(Modifier.weight(1f).clickable(onClickLabel = "Copy SHA-256") { context.copyValue(asset.digest) }) {
+                        Sub(asset.size.pretty() + if (pinned) " · Kept offline" else "")
+                        Text("SHA-256 ${asset.digest.take(12)}…", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            fontSize = 12.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
+                    }
                     opened.link?.let { link ->
                         TextButton({ context.copyValue(link) }) { Text("Copy link") }
                     }

@@ -26,8 +26,10 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         if (progress.isNotBlank()) return progress
         val latest = messages.lastOrNull { it.turn == active }
         return when {
-            latest?.role == "command" && latest.delivery == "inProgress" -> "Running ${latest.text}"
-            latest?.role == "summary" -> latest.text.lineSequence().lastOrNull { it.isNotBlank() }?.trim('*', ' ')
+            latest?.role == "command" && latest.inProgress -> "Running ${latest.text}"
+            latest?.role == "tool" && latest.inProgress -> toolActivity(latest.text).take(160)
+            latest != null && latest.inProgress && latest.isAction -> latest.actionTitle().take(160)
+            latest?.role == "summary" -> latest.detail.ifBlank { latest.text }.lineSequence().lastOrNull { it.isNotBlank() }?.trim('*', ' ')
                 ?.take(160) ?: "Thinking"
             else -> "Thinking"
         }
@@ -97,7 +99,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         locked -> "Locked elsewhere"
         row.restricted -> "Input restricted"
         joined -> if (active.isNotBlank()) "Running" else "Joined"
-        else -> "Read only · lock unchecked"
+        else -> "Viewing only"
     }
     private suspend fun request(name: String, args: Json = Json()) = state.wire.call(name, args.put("threadId", id))
     private fun snapshot() {
@@ -359,7 +361,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         }
         val cached = if (partial) state.rows + relations else emptyList()
         relations = (found + cached).filter { it.parent == id || it.attached == id }.distinctBy { it.id }
-        relationNote = if (partial) "Showing available links only" else ""
+        relationNote = if (partial) "Some related chats may be unavailable." else ""
     }
 
     private suspend fun pages(method: String, args: Json): List<Json> {
@@ -555,7 +557,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                         "fileChange" -> "Editing files"
                         "imageView" -> "Viewing image"
                         "webSearch" -> "Searching the web"
-                        "mcpToolCall", "dynamicToolCall" -> "Using " + data.str("tool", "a tool").take(80)
+                        "mcpToolCall", "dynamicToolCall" -> toolActivity(data.str("tool")).take(80)
                         "agentMessage", "plan" -> "Writing"
                         "collabAgentToolCall" -> "Working with agents"
                         else -> ""

@@ -2,6 +2,8 @@ package io.github.harryzhou2000.codex
 
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.semantics.SemanticsActions
 import kotlinx.coroutines.runBlocking
 import android.graphics.Color
@@ -42,6 +44,7 @@ class ReaderUiTest {
 
     private fun snapshot(name: String) {
         if (InstrumentationRegistry.getArguments().getString("screenshots") != "1") return
+        ui.mainClock.advanceTimeBy(500)
         ui.waitForIdle()
         // Android window animations run outside Compose's test clock.
         android.os.SystemClock.sleep(450)
@@ -62,15 +65,27 @@ class ReaderUiTest {
                 "Update the release notes", "Render the lighting study").mapIndexed { n, name ->
                 val project = when (n) { in 0..2 -> "Studio"; in 3..6 -> "Android"; else -> "Graphics" }
                 ThreadRow.from(obj("id" to "sample-$n", "name" to name, "projectName" to project, "cwd" to "/work/$project",
-                    "recencyAt" to 1000 - n, "status" to obj("type" to if (n == 0) "active" else "idle")))
+                    "recencyAt" to System.currentTimeMillis() / 1000 - (n * n * 640L + 120),
+                    "status" to obj("type" to if (n == 0) "active" else "idle")))
             }
             state.online = true
         }
         ui.onNodeWithText("Projects").assertIsDisplayed()
-        ui.onNodeWithText("Ask Codex").assertIsDisplayed()
+        ui.onNodeWithText("New session").assertIsDisplayed()
         ui.onNodeWithText("Desktop").assertIsDisplayed()
         ui.onNodeWithText("Running").assertIsDisplayed()
         snapshot("projects")
+        if (android.animation.ValueAnimator.areAnimatorsEnabled() && state.projectScroll.canScrollForward) {
+            val first = ui.onNodeWithText("Studio")
+            val top = first.getUnclippedBoundsInRoot().top.value
+            first.performTouchInput { down(center); moveBy(Offset(0f, 210f), 120) }
+            ui.waitForIdle()
+            val held = first.getUnclippedBoundsInRoot().top.value - top
+            assertTrue("Edge displacement $held dp", held > 0f && held <= 53f)
+            first.performTouchInput { advanceEventTime(150); up() }
+            ui.waitForIdle()
+            assertEquals(top, first.getUnclippedBoundsInRoot().top.value, 1f)
+        }
         ui.onNodeWithText("Studio").performClick()
         ui.onNodeWithText("Prepare a new build").assertDoesNotExist()
         ui.onNodeWithText("Studio").performClick()
@@ -79,7 +94,78 @@ class ReaderUiTest {
         ui.onNodeWithText("Manage remotes").assertExists()
         ui.onNodeWithText("Add remote").assertExists()
         ui.onNodeWithText("Archived sessions").assertExists()
+        snapshot("menu")
         ui.runOnIdle { state.online = false }
+    }
+
+    @Test fun elasticEdgeUsesOnlyUnconsumedInput() {
+        for (horizontal in listOf(true, false)) {
+            val edge = ElasticEdge(horizontal, 80f)
+            val delta = if (horizontal) Offset(100f, 0f) else Offset(0f, 100f)
+            val user = NestedScrollSource.UserInput
+            assertEquals(delta, edge.applyToScroll(delta, user) { it })
+            assertFalse(edge.isInProgress)
+            assertEquals(Offset.Zero, edge.applyToScroll(delta, NestedScrollSource.SideEffect) { Offset.Zero })
+            assertFalse(edge.isInProgress)
+            assertEquals(delta, edge.applyToScroll(delta, user) { it * .5f })
+            assertTrue(edge.isInProgress)
+            repeat(10) { edge.applyToScroll(delta, user) { Offset.Zero } }
+            var forwarded = Offset.Zero
+            edge.applyToScroll(-delta, user) { forwarded = it; it }
+            assertTrue(forwarded.getDistance() in 20f..60f)
+            assertFalse(edge.isInProgress)
+        }
+    }
+
+    @Test fun remoteOrderPersistsAndResets() {
+        val app = ui.runOnIdle { ViewModelProvider(ui.activity)[Workspace::class.java] }
+        assumeTrue(app.hosts.isEmpty())
+        val hosts = listOf("Desktop", "Linux", "Laptop", "Studio").map {
+            Host(java.util.UUID.randomUUID().toString(), "127.0.0.1", 1, "demo", "", nickname = it)
+        }
+        fun attempt(host: Host) {
+            ui.runOnIdle { app.open(host) }
+            ui.waitUntil(18000) { !app.pending }
+            ui.runOnIdle { app.notice = "" }
+        }
+        fun order() = ui.runOnIdle { Workspace(ui.activity.application).orderedHosts.map { it.title } }
+        fun manage() {
+            ui.onNodeWithContentDescription("More options").performClick()
+            ui.onNodeWithText("Manage remotes").performClick()
+            ui.onNodeWithText("Reorder").performClick()
+        }
+        try {
+            snapshot("welcome")
+            hosts.take(3).forEach(::attempt)
+            attempt(hosts[1])
+            assertEquals(listOf("Desktop", "Linux", "Laptop"), order())
+            manage()
+            ui.onNodeWithContentDescription("Move Desktop up").assertIsNotEnabled()
+            ui.onNodeWithContentDescription("Move Linux up").performClick()
+            assertEquals(listOf("Linux", "Desktop", "Laptop"), order())
+            ui.waitForIdle()
+            snapshot("order")
+            val handle = ui.onNodeWithContentDescription("Drag Laptop")
+            val distance = handle.fetchSemanticsNode().boundsInRoot.top -
+                ui.onNodeWithContentDescription("Drag Desktop").fetchSemanticsNode().boundsInRoot.top
+            handle.performTouchInput {
+                down(center)
+                moveBy(androidx.compose.ui.geometry.Offset(0f, -distance * 1.1f))
+            }
+            ui.waitUntil(3000) { app.orderedHosts[1].title == "Laptop" }
+            handle.performTouchInput { up() }
+            ui.onNodeWithContentDescription("Close").performClick()
+            attempt(hosts[0].copy(nickname = "Work"))
+            attempt(hosts.last())
+            assertEquals(listOf("Linux", "Laptop", "Work", "Studio"), order())
+            ui.runOnIdle { app.forget(hosts[1]) }
+            assertEquals(listOf("Laptop", "Work", "Studio"), order())
+            manage()
+            ui.onNodeWithText("Reset to order added").performClick()
+            assertEquals(listOf("Work", "Laptop", "Studio"), order())
+        } finally {
+            ui.runOnIdle { app.hosts.forEach(app::forget); app.resetRemoteOrder() }
+        }
     }
 
     @Test fun markdownAndLinks() {
@@ -158,6 +244,65 @@ class ReaderUiTest {
         ui.onNodeWithText("Release notes").performClick()
         ui.waitUntil(5000) { app.session?.chat?.id == "Release notes" }
         ui.runOnIdle { app.session!!.online = false }
+    }
+
+    @Test fun conversationControlsAndToolDetails() {
+        val demo = start().state
+        val app = demo.app
+        val chat = ui.runOnIdle {
+            val state = SessionState(app, demo.host.copy(id = "display", nickname = "Desktop"), null, demo.vault, "Demo")
+            app.disconnect()
+            app.session = state
+            state.enter(ThreadRow.from(obj("id" to "example-65f421c9", "name" to "Offline video playback",
+                "projectName" to "Studio", "cwd" to "/studio", "model" to "gpt-5.5", "reasoningEffort" to "high")), fresh = true)
+            state.online = true
+            state.chat!!.apply {
+                joined = true
+                usage = Usage(48000, 192000, 126000)
+                goal = obj("status" to "active", "objective" to "Check offline video playback")
+                state.queueEnabled = true
+                active = "work"
+                messages = listOf(
+                    Message("question", "user", listOf(Part("Can I play a saved clip offline?")), "work"),
+                    Message("reply", "assistant", listOf(Part("Yes. Open a clip and tap the **heart** to keep it offline.")), "work"),
+                    Message("cmd", "command", listOf(Part("./gradlew test")), "work", delivery = "completed", detail = "BUILD SUCCESSFUL"),
+                    Message("edit", "changes", emptyList(), "work", delivery = "completed",
+                        links = listOf("/studio/Player.kt"), detail = "- player.stream(url)\n+ player.open(cached)"),
+                    Message("tool", "tool", listOf(Part("read_file")), "work", delivery = "inProgress", detail = "Player.kt"))
+            }
+        }
+        try {
+            ui.onNodeWithText("Context 25%").assertIsDisplayed()
+            ui.onNodeWithText("Reading file").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Stop active turn").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Expand actions").performClick()
+            ui.onNodeWithText("Edited 1 file").performClick()
+            ui.onNodeWithText("Copy diff").assertIsDisplayed()
+            snapshot("tools")
+            ui.onNodeWithContentDescription("Collapse actions").performScrollTo().performClick()
+            ui.runOnIdle { chat.draft = "Check the audio track too." }
+            snapshot("chat")
+            ui.onNodeWithContentDescription("Add files and options").performClick()
+            ui.onNodeWithText("Photos and videos").assertIsDisplayed()
+            snapshot("attach")
+            ui.onNodeWithText("Manage goal").performClick()
+            ui.onNodeWithText("Active").assertExists()
+            ui.onNodeWithContentDescription("Close").performClick()
+            ui.onNodeWithText("Context 25%").performClick()
+            ui.onNodeWithText("Copy thread ID").assertExists()
+            snapshot("details")
+            ui.onNodeWithContentDescription("Close").performClick()
+            ui.runOnIdle { chat.joined = false; chat.state.locks[chat.id] = true }
+            ui.onNodeWithText("Locked").assertIsDisplayed()
+            ui.onNodeWithText("Queue").assertIsEnabled()
+            ui.onNodeWithText("Retry join").assertIsDisplayed()
+            snapshot("locked")
+            ui.onNodeWithText("Retry join").performClick()
+            ui.onNodeWithText("Join session").assertExists()
+            ui.onNodeWithContentDescription("Close").performClick()
+        } finally {
+            ui.runOnIdle { chat.draft = ""; chat.state.online = false }
+        }
     }
 
     @Test fun migrateAndRetainDeviceKeyAcrossRemotes() {
