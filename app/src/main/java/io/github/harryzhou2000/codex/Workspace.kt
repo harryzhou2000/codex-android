@@ -170,7 +170,13 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 opened.load()
                 remote = null
             } catch (e: HostCheck) {
-                pinCheck = host to e
+                if (isActive) pinCheck = host to e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Publish the failure before clearing pending. Closing SSH can
+                // suspend and the user may start another connection meanwhile.
+                if (isActive) notice = e.display()
             } finally {
                 if (isActive) connecting = null
                 password.fill(0)

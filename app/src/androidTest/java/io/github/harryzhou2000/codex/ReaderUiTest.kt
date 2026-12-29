@@ -364,7 +364,8 @@ class ReaderUiTest {
         ui.waitUntil(8000) { app.deviceKey.isNotBlank() }
         val key = app.deviceKey
         ui.onNodeWithText("Save and connect").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
-        ui.waitUntil(20000) { !app.pending && app.notice.isNotBlank() }
+        ui.waitUntil(20000) { !app.pending }
+        assertTrue("Failed connection must show an error when the spinner stops", app.notice.isNotBlank())
         val host = app.hosts.single { it.title == name }
         try {
             assertEquals("", host.fingerprint)
