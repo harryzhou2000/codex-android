@@ -305,6 +305,121 @@ class ReaderUiTest {
         }
     }
 
+    @Test fun trustedSteeringWithoutJoining() {
+        val demo = start().state
+        val app = demo.app
+        val state = SessionState(app, demo.host.copy(id = "test-steer", nickname = "Desktop"), null, demo.vault, "windows")
+        val originalMode = state.defaultMode
+        val received = mutableListOf<Pair<String, String>>()
+        val home = "/work/.codex"
+        val id = "example-aac5357b"
+        var trusted = false
+        var mode = "hook"
+        val client = Steering(home, false) { session, input ->
+            if (session == null) {
+                val hooks = Json()
+                for (event in steerEvents) hooks.put(event, obj("config" to "configured", "enabled" to true,
+                    "trust" to if (trusted || event != "Stop") "trusted" else "modified"))
+                SteerReply(if (trusted) 0 else 3, obj("ok" to trusted, "version" to "0.2.0", "home" to home,
+                    "ready" to trusted, "hooks" to hooks).toString())
+            } else {
+                received += session to input
+                when (mode) {
+                    "queue" -> SteerReply(0, obj("ok" to true, "route" to "queue", "thread" to session,
+                        "status" to "queued", "resume_requested" to true, "warning" to "failed to resume").toString())
+                    "unknown" -> SteerReply(1, "")
+                    else -> SteerReply(0, obj("ok" to true, "route" to "hook", "thread" to session,
+                        "status" to "delivered", "event" to "PostToolUse").toString())
+                }
+            }
+        }
+        val draft = "Please run the audio checks too.\nKeep the current build."
+        val chat = ui.runOnIdle {
+            app.disconnect()
+            app.session = state
+            state.enter(ThreadRow.from(obj("id" to id, "name" to "Offline video playback",
+                "projectName" to "Studio", "cwd" to "/studio")), fresh = true)
+            state.online = true
+            state.steering = client
+            state.chooseDefault("Queue")
+            state.queueEnabled = true
+            state.locks[id] = true
+            state.checkSteering()
+            state.chat!!.apply {
+                active = "testing"
+                messages = listOf(
+                    Message("prompt", "user", listOf(Part("Can you verify offline playback?")), active),
+                    Message("reply", "assistant", listOf(Part("I’m checking the saved video with networking disabled.")), active))
+                this.draft = draft
+            }
+        }
+        try {
+            ui.onNodeWithContentDescription("Choose how to send").assertDoesNotExist()
+            ui.onNodeWithContentDescription("Thread menu").performClick()
+            ui.onNodeWithText("Options").performClick()
+            ui.onNodeWithText("Check again").performScrollTo()
+            ui.onNodeWithText("Trust required").assertIsDisplayed()
+            ui.onNodeWithText("Stop").assertIsDisplayed()
+            ui.runOnIdle { trusted = true }
+            ui.onNodeWithText("Check again").performClick()
+            ui.onNodeWithText("All five hooks trusted").assertIsDisplayed()
+            snapshot("steer-trust")
+            ui.onNodeWithContentDescription("Close options").performClick()
+            ui.onNodeWithContentDescription("Stop active turn").assertDoesNotExist()
+            ui.runOnIdle { state.chooseDefault("Steer") }
+            ui.onNodeWithText("Steer").assertIsEnabled()
+            ui.runOnIdle { state.chooseDefault("Queue") }
+            ui.onNodeWithText("Queue").performTouchInput { longClick() }
+            ui.onNodeWithText("Steer without joining").assertIsDisplayed()
+            snapshot("steer-choices")
+            ui.onNodeWithText("Steer without joining").performClick()
+            ui.onNodeWithText("Delivered through the remote hook").assertIsDisplayed()
+            assertEquals(listOf(id to draft), received)
+            assertTrue(chat.locked && !chat.joined && chat.draft.isEmpty())
+            ui.runOnIdle {
+                state.chooseDefault("Steer")
+                mode = "queue"
+                chat.draft = "Test idle fallback"
+                chat.active = ""
+            }
+            ui.onNodeWithText("Queue").assertIsEnabled()
+            ui.onNodeWithContentDescription("Choose how to send").performClick()
+            ui.onNodeWithText("Steer without joining").performClick()
+            ui.onNodeWithText("Queued on host · check resume").assertIsDisplayed()
+            assertEquals(2, received.size)
+            assertTrue(chat.queuedRemotely && chat.draft.isEmpty() && !chat.joined)
+            ui.runOnIdle { mode = "unknown"; chat.draft = "Keep this draft"; chat.submit("Steer") }
+            ui.onNodeWithText("Steering delivery is uncertain.", substring = true).assertIsDisplayed()
+            ui.onNodeWithText("OK").performClick()
+            assertEquals("Keep this draft", chat.draft)
+            ui.runOnIdle { trusted = false; chat.submit("Steer") }
+            ui.onNodeWithText("Trust required.", substring = true).assertIsDisplayed()
+            ui.onNodeWithText("OK").performClick()
+            ui.onNodeWithContentDescription("Choose how to send").assertDoesNotExist()
+            assertEquals("Keep this draft", chat.draft)
+            assertEquals(3, received.size)
+            ui.runOnIdle {
+                trusted = true
+                state.checkSteering()
+                state.queueEnabled = false
+                assertTrue(chat.canSteerWithoutJoin)
+                state.archived = true
+                assertFalse(chat.canSteerWithoutJoin)
+                state.archived = false
+                chat.row = chat.row.copy(restricted = true)
+                assertFalse(chat.canSteerWithoutJoin)
+                chat.row = chat.row.copy(restricted = false)
+                chat.joined = true
+                assertFalse(chat.canSteerWithoutJoin)
+                chat.joined = false
+                state.online = false
+                assertFalse(chat.canSteerWithoutJoin)
+            }
+        } finally {
+            ui.runOnIdle { chat.draft = ""; state.chooseDefault(originalMode); state.online = false; state.close() }
+        }
+    }
+
     @Test fun migrateAndRetainDeviceKeyAcrossRemotes() {
         val token = java.util.UUID.randomUUID().toString()
         val context = object : android.content.ContextWrapper(ui.activity) {

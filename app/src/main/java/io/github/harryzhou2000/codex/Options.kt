@@ -46,8 +46,8 @@ import kotlinx.coroutines.withContext
                         Action(mode, state.defaultMode == mode, choice = true) { state.chooseDefault(mode) }
                     }
                 }
-                Sub(if (state.defaultMode == "Queue") "Queue waits for the turn to finish. Hold Send to steer once."
-                    else "Steer sends input now and may interrupt generation. Hold Send to queue once.")
+                Sub(if (state.defaultMode == "Queue") "Queue waits for the turn to finish. Hold the send button to steer once."
+                    else "Joined sessions may interrupt generation. Without joining, Steer waits for a hook. Hold the send button to queue once.")
                 state.chat?.takeIf { it.joined }?.let { chat ->
                     LaunchedEffect(chat) { chat.readInterruptSetting() }
                     val status = when (chat.instantInterrupt) { true -> "On"; false -> "Off"; null -> "Unknown" }
@@ -55,6 +55,7 @@ import kotlinx.coroutines.withContext
                 }
             }
             CacheSettings(app, state)
+            if (state != null && !state.demo) SteeringSettings(state)
             OptionGroup("Appearance", IconSet.Settings) { AccentPicker(app) }
             OptionGroup("SSH device key", IconSet.Lock) {
                 DeviceKeyInfo(app)
@@ -89,6 +90,35 @@ import kotlinx.coroutines.withContext
             }
             if (state != null) OutlinedButton({ close(); app.stopRemote() }, enabled = app.transfer.isBlank()) {
                 Text(if (state.demo) "Exit preview" else "Disconnect")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable private fun SteeringSettings(state: SessionState) {
+    val context = LocalContext.current
+    val client = state.steering
+    val check = client?.check ?: SteerCheck(SteerStatus.Unchecked)
+    val checking = client?.checking == true
+    OptionGroup("Steer without joining", terminalIcon) {
+        Line {
+            if (checking) RunningIndicator()
+            else Icon(if (check.ready) IconSet.Check else IconSet.Info, null, Modifier.size(17.dp),
+                tint = if (check.ready) colors.primary else colors.onSurfaceVariant)
+            Text(if (checking) "Checking remote…" else check.status.label,
+                Modifier.weight(1f).padding(start = 7.dp), fontWeight = FontWeight.Medium)
+            if (check.version.isNotEmpty()) Sub("v${check.version}")
+        }
+        if (check.affected.isNotEmpty()) Sub(check.affected.joinToString(" · "))
+        Sub(check.help)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton({ state.checkSteering() }, enabled = state.online && client != null && !checking,
+                contentPadding = PaddingValues(horizontal = 16.dp)) {
+                Text("Check again")
+            }
+            TextButton({ context.openUrl("https://github.com/harryzhou2000/codex-steer#review-and-trust-the-hooks") }) {
+                Text("Setup guide")
             }
         }
     }

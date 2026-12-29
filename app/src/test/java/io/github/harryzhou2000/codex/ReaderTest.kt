@@ -47,7 +47,19 @@ class ReaderTest {
         try {
             Wire(process.inputStream, process.outputStream).use { wire ->
                 runBlocking {
-                    assertTrue(wire.initialize().has("platformOs"))
+                    val server = wire.initialize()
+                    assertTrue(server.has("platformOs"))
+                    if (System.getenv("CODEX_TEST_STEER_READY") == "1") {
+                        val windows = server.str("platformOs") == "windows"
+                        val doctor = ProcessBuilder(localSteerCommand(windows, null, "codex")).start()
+                        try {
+                            doctor.outputStream.close()
+                            assertTrue(doctor.waitFor(20, java.util.concurrent.TimeUnit.SECONDS))
+                            val report = SteerReply(doctor.exitValue(), doctor.inputStream.bufferedReader().readText())
+                            val check = parseDoctor(report, server.str("codexHome"), windows)
+                            assertEquals(SteerStatus.Ready, check.status)
+                        } finally { doctor.destroyForcibly() }
+                    }
                     val rows = wire.call("thread/list", obj("limit" to 1, "currentAccountOnly" to true,
                         "modelProviders" to org.json.JSONArray(), "sortKey" to "recency_at", "sortDirection" to "desc"))
                     assertTrue(rows.has("data"))

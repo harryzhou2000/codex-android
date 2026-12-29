@@ -2,7 +2,7 @@
 
 A lightweight Kotlin and Compose client for your own Codex sessions. Android connects over SSH and runs `codex app-server proxy` on the host. The proxy speaks WebSocket over the SSH channel to the shared daemon. Your Codex login, model provider, tools and running work stay on the host. No extra bridge, bundled browser or public app-server port is required.
 
-**Preview 0.1.8** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
+**Preview 0.1.9** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
 
 ## Connect
 
@@ -30,12 +30,30 @@ The home screen groups sessions by project. Select a remote at the top, tap a pr
 - **Running**, **Needs approval**, **Needs input** and **Needs review** show live activity on the session list and in related chats. The app uses daemon events and periodically refreshes visible sessions while the list is open. Offline lists hide live indicators. A private Desktop process may not expose its activity through a separate daemon.
 - Opening a thread reads history without resuming. Scroll up to page back. Three or more consecutive actions in one turn collapse into a single line with counts and failure status. Expand the group and individual tool summaries for arguments and output, **View image** for a zoomable image, or edits for diffs and links to current files. **Files** from the thread or its project header opens the most specific matching project directory, falling back to the session directory within the host's readable root. The session list's **⋮ → Files** action still browses the whole approved directory.
 - **Queue without joining** works on eligible threads with server queue support. Type a follow-up in the composer and tap **Queue**, even when the composer says **Locked**. Tap **Queue · N** above the chat to see pending messages. “Queued on host” confirms acceptance. An attached owner can pick it up after its turn or while idle. With no owner the input may wait until the thread resumes. Check the queue and history before resending. While a chat is open without joining, the app checks the host for updates every six seconds. A running turn shows **Thinking**, a short activity summary or a waiting status above the composer. A separate owner may expose less detail than a joined session.
+- **[Steer without joining](#steer-without-joining)** appears in the send menu when the remote helper and its five hooks pass the trust check. It also works when the composer says **Locked**.
 - **Join** resumes a session and may dispatch queued work or an active goal. A running turn alone does not establish a writer conflict. A conflicting writer is shown when reported by the daemon. Retry after that writer releases the session. The client never removes host locks.
 - Tap the title for thread ID, context and routing details. Usage can be unknown until the daemon reports it. Use the permission and model controls below the draft to change access, model and effort. Available options depend on server policy. The thread menu includes goals, queue management and session actions.
 - Tap **+** for photos, videos, audio, files and send settings. After joining, an idle send starts a turn. During a turn the send button shows the current default for this remote, initially **Queue**. Hold it for a one-time **Queue** or **Steer** choice. Steer targets the expected turn ID and never retries as a fresh turn. Codex 0.180.0 controls preemption through the host's `instant_interrupt` feature. The app reads this setting when available and leaves it unchanged. There is no per-message override. Even with instant interruption disabled, a steer may wake waiting tools. Choose Queue to wait. The square **Stop turn** button asks for confirmation.
 - After joining, **Resume** appears for the latest interrupted or failed turn. Confirm the displayed continuation to start a new turn in the same thread. The app checks the latest turn again before sending. The server does not offer an atomic resume of a stopped inference. If another client is active, coordinate before resuming.
 - Draft text and selected files are stored privately per host, account and thread. They survive closing the app. Resume leaves drafts intact. Sending clears the submitted draft after acknowledgement. If delivery is uncertain, check history and the queue before retrying.
 - Screen off closes SSH and port forwarding. After unlock or an unexpected connection loss the app retries up to four times with increasing delays. It rechecks the pinned host, account and Codex home before rejoining the previously joined chat if it is still open. Rejoining can dispatch pending server work. The app never automatically resends a draft or reopens a forwarded port. Encrypted imported keys may require their passphrase again. After retries, use **Reconnect** on the offline banner. Explicit offline mode and manual disconnect stay offline.
+
+## Steer without joining
+
+1. Install [codex-steer](https://github.com/harryzhou2000/codex-steer#install-on-the-codex-host) on the session host as the SSH user. The helper, hooks and daemon must share the same Codex home and inbox. The tested helper version is 0.2.0.
+2. [Review and trust the five commands](https://github.com/harryzhou2000/codex-steer#review-and-trust-the-hooks) in **Desktop → Settings → Hooks** or `/hooks` in Codex CLI. Reopen the target session to load the hooks. Android never grants trust. A successful check verifies configuration, but an already running client may still need to reload it.
+3. On Android, connect and open **⋮ → Options → Steer without joining**. The card shows the CLI version, readiness and any affected hooks. Use **Check again** after a change. The app checks each connection, including reconnects, and checks again just before sending.
+4. Open an eligible session and type a message. Tap the arrow next to **Queue** or hold the send button and choose **Steer without joining**. During a running turn, the remote’s **During a turn** setting selects the primary action. If the session looks idle, **Queue** stays primary when available. Offline, archived and input-restricted sessions cannot use the helper.
+
+| Action | What happens |
+| --- | --- |
+| Queue | Adds a follow-up through the daemon. This works independently of codex-steer on hosts that support the queue. |
+| Steer without joining | Sends the exact thread ID to codex-steer. A live turn can receive the message through `PostToolUse` or `Stop`. Android never requests urgent delivery or changes `instant_interrupt`. If the thread is idle or finishes before delivery, the helper can queue once and request a resume. |
+| Steer after joining | Uses the daemon’s native `turn/steer` with the expected turn ID. |
+
+Check the receipt above the composer. A hook receipt confirms that the hook returned the message. A queue receipt confirms acceptance, and a resume request can still fail. If delivery is uncertain, Android keeps the draft and never retries automatically. Inspect the thread, queue and `codex-steer events` before resending. Attachments sent through the helper are uploaded after confirmation and included as Markdown references to files on the host.
+
+Android runs `doctor --json` and `send --session ID --stdin --json --timeout 60` over separate SSH channels without a terminal. Message text travels on UTF-8 stdin. Discovery starts in the SSH account’s `CODEX_HOME` (default `~/.codex`). Windows uses `bin\codex-steer.exe` or `python -I` with `bin\codex-steer.pyz`. Linux and macOS use `bin/codex-steer` or `codex-steer` on PATH. If your Codex launcher sets a custom home, make it available to the noninteractive SSH login too. The app rejects a home that differs from the daemon’s.
 
 ## Questions and approvals
 
@@ -49,7 +67,7 @@ Another client resolving a request removes the popup. Disconnecting clears the p
 
 For a remote project, use [Desktop's SSH connection](https://learn.chatgpt.com/docs/remote-connections) and point Android at the same SSH user, Codex home and running app-server socket. Check `codex app-server daemon version` in the remote login. Multiple clients can join the same active turn through one server.
 
-A local Desktop chat may instead belong to a private stdio process. Sharing history alone does not share that live server. See [upstream attachment discussion](https://github.com/openai/codex/issues/25914) and [writer conflicts](https://github.com/openai/codex/issues/56357). For those chats, try **Queue** while both processes share the same Codex home. Direct controls such as Steer and Interrupt require a shared server or releasing the other writer and joining here. This app does not patch Desktop, change its transport or bypass locks.
+A local Desktop chat may belong to a private stdio process. Sharing history alone does not share that live server. See [upstream attachment discussion](https://github.com/openai/codex/issues/25914) and [writer conflicts](https://github.com/openai/codex/issues/56357). When both clients share the same Codex home, try **Queue** or [Steer without joining](#steer-without-joining). The owning client keeps its lock. Direct controls such as **Stop turn** still require a successful join.
 
 ## Rendering and storage
 

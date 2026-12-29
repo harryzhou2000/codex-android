@@ -124,7 +124,16 @@ import kotlinx.coroutines.withContext
                 Action("Resume", true, !chat.sending) { panel = "Resume" }
             }
         }
-        if (chat.writable || chat.queueOnly) Composer(chat, browse, options) { panel = it }
+        chat.steerReceipt?.let { receipt ->
+            Line(Modifier.padding(horizontal = 14.dp, vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+                .background(colors.surfaceContainer).padding(start = 12.dp)) {
+                Icon(if (receipt.warning) IconSet.Warning else if (receipt.queued) queueIcon else IconSet.Check,
+                    null, Modifier.size(17.dp), if (receipt.warning) colors.error else colors.primary)
+                Sub(receipt.label, Modifier.weight(1f).padding(horizontal = 8.dp))
+                Glyph(IconSet.Close, "Dismiss steering receipt") { chat.steerReceipt = null }
+            }
+        }
+        if (chat.writable || chat.viewing) Composer(chat, browse, options) { panel = it }
         else Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 14.dp, vertical = 10.dp)) {
             Icon(IconSet.Lock, null, Modifier.size(17.dp))
             Sub(chat.badge, Modifier.weight(1f).padding(horizontal = 8.dp))
@@ -356,11 +365,11 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
 @OptIn(ExperimentalFoundationApi::class)
 @Composable fun Composer(chat: Chat, browse: () -> Unit, options: () -> Unit, sheet: (String) -> Unit) {
     val state = chat.state
-    var confirm by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var choosing by remember(chat.active, chat.row.active) { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
+    var choosing by remember(chat.active, chat.row.active, chat.joined, chat.canSteerWithoutJoin) { mutableStateOf(false) }
     fun send(mode: String) {
         choosing = false
-        if (!state.demo && chat.files.isNotEmpty()) confirm = mode to chat.active
+        if (!state.demo && chat.files.isNotEmpty()) confirm = Triple(mode, chat.active, chat.joined)
         else chat.submit(mode)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
@@ -370,11 +379,17 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
         if (it.isNotEmpty()) chat.state.app.pick(chat, it)
     }
     val running = chat.active.isNotEmpty() || chat.row.active
-    val intent = if (chat.queueOnly) "Queue" else if (running) state.defaultMode else "Send"
+    val intent = when {
+        chat.viewing && !chat.canQueue -> "Steer"
+        chat.viewing && !chat.canSteerWithoutJoin -> "Queue"
+        running -> state.defaultMode
+        chat.viewing -> "Queue"
+        else -> "Send"
+    }
     var add by remember { mutableStateOf(false) }
     val ready = (chat.draft.isNotBlank() || chat.files.isNotEmpty()) && !chat.sending
     val canQueue = chat.canQueue
-    val canSteer = chat.writable && chat.active.isNotBlank()
+    val canSteer = chat.canSteer
     val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
     var focused by remember { mutableStateOf(false) }
     val divider by animateColorAsState(if (focused) colors.primary.copy(alpha = .48f) else colors.outlineVariant,
@@ -411,7 +426,8 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                 cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
                     if (chat.draft.isEmpty()) Text(when {
                         state.demo -> "Write Markdown or add media…"
-                        chat.queueOnly -> "Queue a follow-up…"
+                        chat.canSteerWithoutJoin -> "Send without joining…"
+                        chat.viewing -> "Queue a follow-up…"
                         chat.messages.isEmpty() -> "Ask Codex…"
                         else -> "Ask a follow-up…"
                     }, color = colors.onSurfaceVariant)
@@ -437,14 +453,17 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                     }
                 }
                 if (state.demo) Sub("Local only", Modifier.weight(1f).padding(start = 9.dp))
-                else if (chat.queueOnly) {
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        if (chat.locked) Icon(IconSet.Lock, null, Modifier.size(15.dp), colors.onSurfaceVariant)
-                        Text(if (chat.locked) "Locked" else "Viewing", Modifier.weight(1f, false)
-                            .semantics { stateDescription = chat.badge }.padding(start = 5.dp),
-                            fontSize = 13.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton({ sheet("Join") }, enabled = !chat.sending, contentPadding = PaddingValues(horizontal = 9.dp)) {
-                            Text(if (chat.locked) "Retry join" else "Join")
+                else if (chat.viewing) {
+                    BoxWithConstraints(Modifier.weight(1f)) {
+                        val compact = maxWidth < (if (chat.locked) 142.dp else 112.dp) * androidx.compose.ui.platform.LocalDensity.current.fontScale
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (chat.locked) Icon(IconSet.Lock, if (compact) chat.badge else null, Modifier.size(15.dp), colors.onSurfaceVariant)
+                            if (!compact) Text(if (chat.locked) "Locked" else "Viewing", Modifier.padding(start = 5.dp)
+                                .semantics { stateDescription = chat.badge }, fontSize = 13.sp, lineHeight = 17.sp,
+                                color = colors.onSurfaceVariant, maxLines = 1)
+                            TextButton({ sheet("Join") }, enabled = !chat.sending, contentPadding = PaddingValues(horizontal = 9.dp)) {
+                                Text(if (chat.locked) "Retry join" else "Join")
+                            }
                         }
                     }
                 } else {
@@ -461,9 +480,29 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                         CircularProgressIndicator(Modifier.size(23.dp).semantics { contentDescription = "Sending message" },
                             strokeWidth = 2.5.dp)
                     }
-                } else if (chat.queueOnly) {
-                    Button({ send("Queue") }, enabled = ready, contentPadding = PaddingValues(horizontal = 17.dp)) {
-                        Text("Queue")
+                } else if (chat.viewing && !chat.canSteerWithoutJoin) {
+                    Button({ send("Queue") }, enabled = ready, contentPadding = PaddingValues(horizontal = 17.dp)) { Text("Queue") }
+                } else if (chat.viewing) {
+                    Box {
+                        Row(Modifier.heightIn(min = 48.dp).padding(vertical = 4.dp)
+                            .clip(CircleShape).background(sendColor), verticalAlignment = Alignment.CenterVertically) {
+                            Text(intent, Modifier.combinedClickable(enabled = ready, role = Role.Button,
+                                onClick = { send(intent) }, onLongClickLabel = "Choose how to send",
+                                onLongClick = { choosing = true }).padding(start = 16.dp, end = 9.dp, top = 10.dp, bottom = 10.dp),
+                                color = if (ready) colors.onPrimary else colors.onSurfaceVariant,
+                                fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+                            VerticalDivider(Modifier.height(18.dp), color = if (ready) colors.onPrimary.copy(alpha = .4f) else colors.outlineVariant)
+                            IconButton({ choosing = true }, Modifier.size(40.dp)) {
+                                Icon(IconSet.ArrowDropDown, "Choose how to send", Modifier.size(20.dp),
+                                    tint = if (ready) colors.onPrimary else colors.onSurfaceVariant)
+                            }
+                        }
+                        PopupMenu(choosing, { choosing = false }) {
+                            if (canQueue) MenuEntry("Queue", queueIcon, ready,
+                                hint = "Wait for the current client") { send("Queue") }
+                            MenuEntry("Steer without joining", sendArrow, ready,
+                                hint = "Use the hook or wake an idle session") { send("Steer") }
+                        }
                     }
                 } else if (canSteer && !ready) {
                     FilledIconButton({ sheet("Interrupt") }, colors = IconButtonDefaults.filledIconButtonColors(
@@ -495,17 +534,17 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
             }
         }
     }
-    confirm?.let { (requested, target) ->
+    confirm?.let { (requested, target, joined) ->
         val detail = chat.files.joinToString("\n") {
             val kind = it.mime.substringBefore('/')
-            val direct = kind in listOf("image", "audio") && kind in chat.capabilities
+            val direct = (joined || requested != "Steer") && kind in listOf("image", "audio") && kind in chat.capabilities
             it.name + " · " + if (direct) "Model input" else "Host file link only"
         }
         val linked = if (chat.files.any { it.mime == "text/html" || it.mime == "text/markdown" })
             "\n\nSelect sibling files together to preserve relative links. Filenames will be kept." else ""
         Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail$linked\n\nFiles stay in ${state.remote?.uploadDirectory ?: state.host.upload}. File links do not send the media as model input.", "Continue", { confirm = null }) {
             confirm = null
-            if (target == chat.active) chat.submit(requested)
+            if (target == chat.active && joined == chat.joined && (requested != "Steer" || chat.canSteer)) chat.submit(requested)
             else chat.state.app.notice = "Turn changed. Review the draft."
         }
     }

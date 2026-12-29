@@ -1,6 +1,8 @@
 """Verify Android SSH against a disposable, loopback-only endpoint with a real Codex proxy."""
 import argparse
+import base64
 import hashlib
+import json
 import shutil
 from contextlib import nullcontext
 import logging
@@ -28,6 +30,7 @@ parser.add_argument("--local-page", type=int, help="Also GET this test HTTP port
 parser.add_argument("--preview", action="store_true", help="Exercise the minified APK in the disposable Windows sandbox")
 parser.add_argument("--wsl", action="store_true", help="Run the isolated daemon in Ubuntu WSL with a Linux --codex binary")
 parser.add_argument("--missing-path", action="store_true", help="Simulate noninteractive SSH without ~/.local/bin in PATH")
+parser.add_argument("--steer-cli", type=Path, help="Test an installed codex-steer against a disposable hook inbox")
 args = parser.parse_args()
 if os.getenv("SSH_TEST_DEBUG"):
     logging.basicConfig(level=logging.DEBUG)
@@ -144,6 +147,14 @@ def preview(tunnel, pin, clip):
         find("Join session", True)
         find("OK", True)
         find("Retry join")
+        if args.steer_cli:
+            find("editor", True)
+            adb("shell", "input", "text", "SteerFromPhone")
+            find("Choose how to send", True)
+            find("Steer without joining", True)
+            find("Delivered through the remote hook")
+            find("Retry join")
+            find("Dismiss steering receipt", True)
         find("editor", True)
         adb("shell", "input", "text", "QueueFromPhone")
         find("Queue", True)
@@ -174,14 +185,92 @@ def preview(tunnel, pin, clip):
         test("previewHost", remove=1, **params)
 
 
-async def proxy(process, options):
+class SteeringFixture:
+    """Simulate a reviewed installation. Only fixed argv run in the disposable inbox."""
+
+    def __init__(self, root):
+        self.home = Path(root).resolve() / "isolated"
+        self.probes = self.sends = 0
+        self.thread = None
+
+    async def handle(self, process):
+        command = process.command or ""
+        if command.startswith("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "):
+            command = base64.b64decode(command.split()[-1], validate=True).decode("utf-16le")
+            assert "bin\\codex-steer.exe" in command
+        elif not command.startswith("sh -c ") or "/bin/codex-steer" not in command:
+            process.exit(1)
+            return
+        if not args.steer_cli:
+            process.exit(127)
+            return
+        assert not process.get_terminal_type() and "--urgent" not in command and "--message" not in command
+        body = await asyncio.wait_for(process.stdin.read(), timeout=5)
+        if "doctor --json" in command:
+            assert body == b""
+            self.probes += 1
+            events = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+            hooks = {name: dict(config="configured", enabled=True, trust="trusted") for name in events}
+            reply = dict(home=str(self.home), ready=True, ok=True, hooks=hooks, version="0.2.0")
+        else:
+            match = re.search(r"send --session ([0-9a-f-]{36}) --stdin --json --timeout 60\b", command)
+            assert match and self.probes >= self.sends + 2 and self.sends < (1 if args.preview else 2)
+            if self.thread is None:
+                self.thread = match[1]
+            assert self.thread == match[1]
+            self.sends += 1
+            expected = "SteerFromPhone" if args.preview else "  Line one & \"test\"\nNext · 你好 🎧\r\n"
+            if self.sends == 2:
+                expected = "WakeFromPhone"
+            assert body == expected.encode() and expected.split()[0] not in command
+            reply = await asyncio.to_thread(self.deliver, match[1], body)
+        process.stdout.write(json.dumps(reply).encode() + b"\n")
+        process.exit(0)
+
+    def deliver(self, thread, body):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CODEX_", "OPENAI_"))}
+        env.update(CODEX_HOME=str(self.home), CODEX_STEER_DIR=str(self.home / "inbox"))
+
+        def cli(*argv, data=b""):
+            result = subprocess.run([args.steer_cli, *argv], cwd=self.home, env=env, input=data,
+                                    capture_output=True, timeout=8, check=True)
+            return json.loads(result.stdout)
+
+        def hook(event):
+            payload = dict(session_id=thread, turn_id="fixture-turn", hook_event_name=event)
+            return cli("hook", data=json.dumps(payload).encode())
+
+        if body == b"WakeFromPhone":
+            hook("Stop")
+            # The second user action tests an idle wake on the private fixture socket only.
+            return cli("send", "--session", thread, "--stdin", "--json", "--timeout", "6",
+                       "--codex-bin", str(Path(args.codex).resolve(strict=True)),
+                       "--remote", f"unix://{self.home / 'private' / 's'}", data=body)
+
+        hook("UserPromptSubmit")
+        # An unintended fallback must never be able to launch a real queue.
+        with subprocess.Popen([args.steer_cli, "send", "--session", thread, "--stdin", "--json",
+                               "--timeout", "8", "--codex-bin", str(self.home / "no-queue")],
+                              cwd=self.home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+            sender.stdin.write(body)
+            sender.stdin.close()
+            while not cli("pending", "--json")["messages"]:
+                assert sender.poll() is None, "No hook inbox entry"
+                time.sleep(0.05)
+            result = hook("PostToolUse")
+            assert result["hookSpecificOutput"]["additionalContext"].endswith(body.decode())
+            assert sender.wait(timeout=10) == 0
+            return json.loads(sender.stdout.read())
+
+
+async def proxy(process, options, steering):
     if args.missing_path and process.command == "codex app-server proxy":
         process.stderr.write(b"zsh:1: command not found: codex\n")
         process.exit(127)
         return
     launcher = "~/.local/bin/codex" if args.missing_path else "codex"
     if process.command != launcher + " app-server proxy":
-        process.exit(1)
+        await steering.handle(process)
         return
     if args.wsl:
         cmd = ["wsl.exe", "-d", "ubuntu", "--exec", "python3", "-B", "tools/fixture_daemon.py", args.codex]
@@ -213,6 +302,10 @@ async def proxy(process, options):
 
 
 async def main():
+    if args.steer_cli:
+        if not args.sandbox or args.wsl:
+            raise ValueError("--steer-cli requires a native --sandbox")
+        args.steer_cli = args.steer_cli.resolve(strict=True)
     if args.media and (not args.sandbox or args.wsl or args.preview or os.name != "nt"):
         raise ValueError("--media requires a Windows sandbox")
     if args.local_page and (not args.media or not 1 <= args.local_page <= 65535):
@@ -262,8 +355,9 @@ async def main():
                 def reverse_map_path(self, path):
                     return prefix + super().reverse_map_path(path)
 
+            steering = SteeringFixture(root)
             async with await asyncssh.create_server(Server, "127.0.0.1", 0,
-                    server_host_keys=[server], encoding=None, process_factory=lambda p: proxy(p, options),
+                    server_host_keys=[server], encoding=None, process_factory=lambda p: proxy(p, options, steering),
                     sftp_factory=lambda c: Files(c, chroot=root)) as ssh:
                 tunnel = adb("reverse", "tcp:0", f"tcp:{ssh.get_port()}").strip()
                 try:
@@ -278,6 +372,8 @@ async def main():
                             audio.writeframes(bytes(32000))
                         with external_writer(os.getenv("CODEX_TEST_OWNER", args.codex), home):
                             await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), clip)
+                        if args.steer_cli:
+                            assert steering.sends == 1
                         return
                     if args.media:
                         gallery(Path(root) / "files")
@@ -286,7 +382,11 @@ async def main():
                     await asyncio.to_thread(test, "exercise", sshPort=tunnel, echoPort=port,
                                             pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl),
                                             mediaRoot=prefix.decode() + "/files", pagePort=args.local_page or 0,
-                                            autoUpload=int(posix or args.media), media=int(args.media))
+                                            autoUpload=int(posix or args.media), media=int(args.media),
+                                            steer=int(bool(args.steer_cli)))
+                    if args.steer_cli:
+                        assert steering.sends == 2
+                        print("Verified a UTF-8 hook delivery, a separate idle wake and", steering.probes, "checks", flush=True)
                     if posix:
                         assert (Path(root) / "isolated" / ".android-uploads").stat().st_mode & 0o777 == 0o700
                         print("Verified private upload directory mode 0700", flush=True)

@@ -16,6 +16,8 @@ import java.util.UUID
 
 const val UPLOAD_FOLDER = ".android-uploads"
 internal const val USER_CODEX = "~/.local/bin/codex"
+internal fun validLauncher(value: String) =
+    value.matches(Regex("""[a-zA-Z0-9_./:\\][a-zA-Z0-9_@./:\\-]*"""))
 
 // Only classify startup failures. Keep stderr out of the WebSocket stream,
 // the UI and persistent logs, even if a shell emits sensitive diagnostics.
@@ -119,6 +121,8 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         private set
     var experimental = true
         private set
+    internal var steering: Steering? = null
+        private set
 
     var uploadDirectory: String = host.upload
         private set
@@ -143,7 +147,7 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
 
     private suspend fun initialize(optIn: Boolean): Json {
         experimental = optIn
-        require(launcher == USER_CODEX || launcher.matches(Regex("""[a-zA-Z0-9_./:\\-]+""")) && !launcher.startsWith("-")) {
+        require(launcher == USER_CODEX || validLauncher(launcher)) {
             "Use codex or an executable path without spaces"
         }
         val exec = session.openChannel("exec") as ChannelExec
@@ -170,6 +174,10 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         }
         return result.also {
             val home = RemotePath.grantable(result.str("codexHome"))
+            val windows = result.str("platformOs").equals("windows", ignoreCase = true)
+            steering = Steering(result.str("codexHome"), windows) { id, input ->
+                session.runSteering(steerCommand(windows, id, launcher), input, id != null)
+            }
             if (host.upload.isBlank() && home != null) uploadDirectory = RemotePath.native("$home/$UPLOAD_FOLDER")
         }
     }

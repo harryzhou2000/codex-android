@@ -343,6 +343,11 @@ class SessionState(
         defaultMode = mode
     }
     var queueEnabled by mutableStateOf(experimental)
+    internal var steering by mutableStateOf(initialRemote?.steering)
+    internal fun checkSteering() {
+        val client = steering ?: return
+        if (online && !client.checking) job { client.verify() }
+    }
     val locks = mutableStateMapOf<String, Boolean>()
     private var request = 0
     private var index = linkedMapOf<String, ThreadRow>()
@@ -364,6 +369,7 @@ class SessionState(
         }
     }
     fun load() {
+        checkSteering()
         job {
             folderLock.withLock {
                 extraFolders = withContext(Dispatchers.IO) { vault.folders(host) }
@@ -443,6 +449,7 @@ class SessionState(
     private fun dropConnection() {
         val old = remote ?: return
         remote = null
+        steering = null
         dismissFolder()
         online = false
         timer?.cancel()
@@ -504,6 +511,8 @@ class SessionState(
                         account = owner
                         queueEnabled = experimental
                         online = true
+                        steering = candidate.steering
+                        checkSteering()
                         connectionStatus = ""
                         reconnecting = false
                         refresh()

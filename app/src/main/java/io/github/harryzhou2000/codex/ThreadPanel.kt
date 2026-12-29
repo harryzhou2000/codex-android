@@ -326,7 +326,8 @@ import kotlinx.coroutines.withContext
     LaunchedEffect(Unit) { chat.loadQueue() }
     if (!chat.state.queueEnabled) Sub("This host does not support queued messages.")
     else if (chat.queue.isEmpty()) Sub("No messages are waiting.")
-    if (chat.queueOnly) Sub("Type in the chat and tap Queue. The host can run it as soon as the current turn ends. With no active client, it may wait until the session resumes.")
+    if (chat.viewing && chat.canQueue) Sub("Queue waits for the current turn to finish. With no active client, the message may wait until the session resumes.")
+    if (chat.canSteerWithoutJoin) Sub("Steer can reach the owning client through a trusted hook. If the session is idle, the host queues the message and requests a resume.")
     chat.queue.forEachIndexed { i, item -> key(item.str("id")) {
         val parts = item.entries("input")
         val text = parts.joinToString("\n") { it.str("text") }

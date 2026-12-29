@@ -83,10 +83,19 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     val locked get() = state.locks[id] == true
     val writable get() = state.demo || (state.online && joined && !locked && !row.restricted)
     val canQueue get() = state.demo || (state.online && state.queueEnabled && !row.restricted && !state.archived)
-    val queueOnly get() = !writable && canQueue
+    val canSteerWithoutJoin get() = !joined && !state.demo && state.online && !row.restricted &&
+        !state.archived && validSteerTarget(id) && state.steering?.check?.ready == true
+    val canSteer get() = canSteerWithoutJoin || (writable && active.isNotBlank())
+    val viewing get() = !writable && (canQueue || canSteerWithoutJoin)
+    internal var steerReceipt by mutableStateOf<SteerReceipt?>(null)
     var queuedRemotely by mutableStateOf(false)
         private set
-    private fun canSubmit(mode: String) = if (mode == "Queue") canQueue else writable
+    private fun canSubmit(mode: String) = when (mode) {
+        "Queue" -> canQueue
+        "Steer" -> canSteer
+        "Send" -> writable
+        else -> false
+    }
     val model get() = settings.str("model", row.model)
     val effort get() = settings.str("effort", settings.str("reasoningEffort", row.effort))
     val permission get() = settings.optJSONObject("activePermissionProfile")?.str("id")
@@ -163,7 +172,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
 
     private var ownerCheck: Job? = null
     fun followOwner() {
-        if (joined || !state.online || sending || loading || ownerCheck?.isActive == true) return
+        if (joined || !state.online || state.remote == null || sending || loading || ownerCheck?.isActive == true) return
         loadQueue()
         ownerCheck = state.job {
             identifyTurn()
@@ -269,6 +278,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     private fun accept(result: Json) {
         settings = result
         joined = true
+        steerReceipt = null
         queuedRemotely = false
         readInterruptSetting()
         state.locks.remove(id)
@@ -304,9 +314,12 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             if (e.writerConflict(id)) {
                 state.locks[id] = true
                 joined = false
-                state.app.notice = if (canQueue)
-                    "Another client owns this session. Type a follow-up and tap Queue. Join is only needed for direct control."
-                else "Another client owns this session. Retry once it releases the session."
+                state.app.notice = when {
+                    canSteerWithoutJoin && canQueue -> "Another client owns this session. Use the arrow beside the send button to queue or steer without joining."
+                    canSteerWithoutJoin -> "Another client owns this session. You can steer it without joining."
+                    canQueue -> "Another client owns this session. Type a follow-up and tap Queue. Join is only needed for direct control."
+                    else -> "Another client owns this session. Retry once it releases the session."
+                }
             } else throw e
         } finally { inMutation = false }
     }
@@ -456,6 +469,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     private fun textPart(text: String) = obj("type" to "text", "text" to text, "text_elements" to JSONArray())
     fun submit(mode: String) {
         if (!canSubmit(mode) || sending || inMutation || (draft.isBlank() && files.isEmpty())) return
+        val helper = if (mode == "Steer" && canSteerWithoutJoin) state.steering else null
         val target = active
         val connection = state.remote
         val text = draft
@@ -474,6 +488,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         state.app.transfer(if (selected.isEmpty()) "Sending" else "Uploading") {
             var submitted = false
             sending = true
+            steerReceipt = null
             messages = messages + pending
             try {
                 val input = JSONArray()
@@ -487,7 +502,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                             }
                         }
                         val kind = asset.mime.substringBefore('/')
-                        if (kind in caps && kind in setOf("image", "audio")) {
+                        if (helper == null && kind in caps && kind in setOf("image", "audio")) {
                             input.put(obj("type" to if (kind == "image") "localImage" else "localAudio", "path" to path))
                         } else {
                             val link = android.net.Uri.encode(path.replace('\\', '/'), "/:").replace(")", "%29").replace("(", "%28")
@@ -497,6 +512,24 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                         }
                     }
                     check(canSubmit(mode) && state.remote === connection && state.chat == this@Chat && caps == capabilities) { "Destination changed. Review draft." }
+                }
+                if (helper != null) {
+                    // The helper owns the entire hook → queue decision. No thread/resume,
+                    // interrupt, turn/steer or second submission on any outcome.
+                    state.app.transfer = "Checking hook trust"
+                    val body = input.objects().joinToString("") { it.str("text") }
+                    val receipt = helper.send(id, body) {
+                        check(canSteerWithoutJoin && state.steering === helper && state.remote === connection &&
+                            state.chat === this@Chat && state.app.session === state) { "Destination changed. Review draft." }
+                        state.app.transfer = "Waiting for remote steering"
+                        submitted = true
+                    }
+                    messages = messages.filterNot { it.id == client }
+                    steerReceipt = receipt
+                    queuedRemotely = receipt.queued
+                    if (state.remote === connection && state.online && connection != null) loadQueue()
+                } else if (!state.demo) {
+                    check(mode != "Steer" || joined) { "Session changed. Review your draft." }
                     val args = obj("clientUserMessageId" to client, "input" to input)
                     val method = when (mode) {
                         "Steer" -> {
@@ -532,10 +565,12 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                 updateComposer(Draft(if (draft == text) "" else draft, files.drop(selected.size)))
                 selected.forEach(state.vault::release)
             } catch (e: Exception) {
-                val unknown = submitted && e !is RpcError
-                messages = if (unknown) messages.map { if (it.id == client) it.copy(delivery = "Delivery unknown") else it }
+                val unknown = submitted && e !is RpcError && e !is SteerRejected
+                messages = if (unknown && helper == null) messages.map { if (it.id == client) it.copy(delivery = "Delivery unknown") else it }
                     else messages.filterNot { it.id == client }
-                if (unknown) state.app.notice = "Delivery unknown. Check history before retrying."
+                if (unknown && helper != null) state.app.notice =
+                    "Steering delivery is uncertain. Your draft is saved. Check the thread and host queue before resending."
+                else if (unknown) state.app.notice = "Delivery unknown. Check history before retrying."
                 else throw e
             } finally {
                 sending = false

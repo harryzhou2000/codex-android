@@ -263,8 +263,38 @@ class TransportTest {
             waitFor { session.chat?.messages?.isNotEmpty() == true }
             chat = session.chat!!
             assertFalse(chat.joined)
+            val helper = checkNotNull(session.steering)
+            val steering = args.getString("steer") == "1"
+            val expected = if (steering) SteerStatus.Ready else SteerStatus.Missing
+            waitFor { helper.check.status != SteerStatus.Unchecked }
+            assertEquals(expected, helper.check.status)
+            assertEquals(steering, chat.canSteerWithoutJoin)
+            if (steering) {
+                val input = "  Line one & \"test\"\nNext · 你好 🎧\r\n"
+                scenario.onActivity {
+                    chat.draft = input
+                    chat.submit("Steer")
+                }
+                waitFor { !chat.sending && chat.steerReceipt != null }
+                assertEquals(SteerReceipt(queued = false), chat.steerReceipt)
+                assertFalse(chat.joined)
+                assertEquals("", chat.draft)
+                assertFalse(chat.messages.any { it.text == input })
+                assertTrue(ssh.wire.call("thread/queue/list", obj("threadId" to thread)).entries().isEmpty())
+                scenario.onActivity {
+                    chat.draft = "WakeFromPhone"
+                    chat.submit("Steer")
+                }
+                waitFor { !chat.sending && chat.steerReceipt?.queued == true }
+                assertFalse(chat.joined)
+                assertEquals("", chat.draft)
+                waitFor { chat.active.isBlank() && chat.messages.any { it.text == "WakeFromPhone" } }
+                assertEquals(1, chat.messages.count { it.text == "WakeFromPhone" })
+                assertFalse(chat.joined)
+            }
             scenario.onActivity { chat.join() }
             waitFor { chat.joined && chat.models.isNotEmpty() && !chat.loading && chat.instantInterrupt != null }
+            assertFalse(chat.canSteerWithoutJoin)
             scenario.onActivity {
                 session.browse(ssh.host.root)
                 chat.draft = "Android **message**"
@@ -295,16 +325,20 @@ class TransportTest {
                 scenario.onActivity { chat.draft = "Unsent draft" }
                 ssh.wire.close()
                 waitFor { session.remote !== ssh && session.online && chat.joined && !chat.loading }
+                assertNotSame(helper, session.steering)
+                waitFor { session.steering?.check?.status == expected }
                 assertSame(chat, session.chat)
                 assertEquals("Unsent draft", chat.draft)
                 assertFalse(chat.messages.any { it.text == chat.draft })
                 scenario.onActivity {
                     session.screenOff()
                     assertFalse(session.online)
+                    assertNull(session.steering)
                     assertSame(session, session.app.session)
                     session.unlocked()
                 }
                 waitFor { session.online && chat.joined && !chat.loading }
+                waitFor { session.steering?.check?.status == expected }
                 assertEquals("Unsent draft", chat.draft)
                 assertEquals(1, chat.messages.count { it.text == "Android **message**" })
             }
