@@ -23,6 +23,8 @@ interface Rpc {
     suspend fun call(method: String, params: Json = Json()): Json
 }
 
+internal class ProxyUnavailable(reason: String) : Exception(reason)
+
 // The CLI proxy passes the daemon's WebSocket byte stream unchanged. No TCP
 // listener, loopback connection or DNS lookup is needed for this socket.
 private class DuplexSocket(
@@ -77,9 +79,9 @@ class Wire(input: InputStream, output: OutputStream) : Rpc, Closeable {
         events.close()
     }
     suspend fun initialize(experimental: Boolean = true): Json {
-        check(client.connectBlocking(15, TimeUnit.SECONDS)) { "Check codex app-server proxy. $reason" }
+        if (!client.connectBlocking(15, TimeUnit.SECONDS)) throw ProxyUnavailable(reason)
         val result = call("initialize", obj(
-            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.6"),
+            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.7"),
             "capabilities" to obj("experimentalApi" to experimental, "requestAttestation" to false)
         ))
         client.send(obj("method" to "initialized").toString())

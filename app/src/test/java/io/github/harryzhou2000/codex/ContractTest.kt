@@ -9,6 +9,23 @@ import org.junit.rules.TemporaryFolder
 class ContractTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun onlyPreUpgradeDeviceProfilesAreEligibleForLegacyAuthentication() {
+        val fresh = Host("id", "host", 22, "user", "pin")
+        assertFalse(Host.from(fresh.json()).legacyDeviceKey)
+        val old = fresh.json().apply { remove("legacyDeviceKey") }
+        assertTrue(Host.from(old).legacyDeviceKey)
+        assertFalse(Host.from(old.put("imported", true)).legacyDeviceKey)
+    }
+
+    @Test fun distinguishMissingExecutableFromUnavailableDaemon() {
+        fun missing(text: String, exit: Int = -1) = ProxyDiagnostics().apply { write(text.toByteArray()) }.missingCommand(exit)
+        assertTrue(missing("zsh:1: command not found: codex\n"))
+        assertTrue(missing("sh: 1: codex: not found"))
+        assertTrue(missing("", 127))
+        assertFalse(missing("Error: cannot connect to daemon socket: No such file or directory", 1))
+        assertFalse(missing("x".repeat(2048) + "codex: command not found", 1))
+    }
+
     @Test fun accountDisplaysOnlyRelevantFieldsAndPreservesCacheScope() {
         val profile = obj("type" to "chatgpt", "email" to "a@example.org", "planType" to "plus", "workspaceName" to "Studio")
         val data = obj("userId" to "u", "account" to profile)

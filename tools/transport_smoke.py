@@ -27,6 +27,7 @@ parser.add_argument("--media", action="store_true", help="Send selected emulator
 parser.add_argument("--local-page", type=int, help="Also GET this test HTTP port on host loopback via SSH")
 parser.add_argument("--preview", action="store_true", help="Exercise the minified APK in the disposable Windows sandbox")
 parser.add_argument("--wsl", action="store_true", help="Run the isolated daemon in Ubuntu WSL with a Linux --codex binary")
+parser.add_argument("--missing-path", action="store_true", help="Simulate noninteractive SSH without ~/.local/bin in PATH")
 args = parser.parse_args()
 if os.getenv("SSH_TEST_DEBUG"):
     logging.basicConfig(level=logging.DEBUG)
@@ -174,7 +175,12 @@ def preview(tunnel, pin, clip):
 
 
 async def proxy(process, options):
-    if process.command != "codex app-server proxy":
+    if args.missing_path and process.command == "codex app-server proxy":
+        process.stderr.write(b"zsh:1: command not found: codex\n")
+        process.exit(127)
+        return
+    launcher = "~/.local/bin/codex" if args.missing_path else "codex"
+    if process.command != launcher + " app-server proxy":
         process.exit(1)
         return
     if args.wsl:

@@ -21,7 +21,7 @@ class TransportTest {
     private val id = "instrumentation-temporary"
     @Test fun provision() {
         assumeTrue(args.getString("smoke") == "1")
-        context.filesDir.resolve("smoke.pub").writeText(Keys(context).publicLine(id))
+        context.filesDir.resolve("smoke.pub").writeText(Keys(context).publicLine())
     }
     @Test fun previewHost() {
         assumeTrue(args.getString("preview") == "1")
@@ -100,6 +100,7 @@ class TransportTest {
         fun remote(h: Host) = Remote(h) { keys.attach(it, h, byteArrayOf()) }
         try {
             runBlocking {
+                if (args.getString("sandbox") == "1") failedSetup(host)
                 val refused = runCatching { remote(host.copy(fingerprint = "incorrect")).use { it.connect() } }.exceptionOrNull()
                 assertTrue(refused.toString(), refused is HostCheck && refused.actual == pin)
                 remote(host).use { ssh ->
@@ -144,6 +145,37 @@ class TransportTest {
         } finally {
             keys.delete(id)
             context.filesDir.resolve("smoke.pub").delete()
+        }
+    }
+
+    private suspend fun failedSetup(host: Host) {
+        val draft = host.copy(id = java.util.UUID.randomUUID().toString(), fingerprint = "",
+            launcher = "missing-fixture-executable")
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var app: Workspace
+            scenario.onActivity { activity ->
+                app = ViewModelProvider(activity)[Workspace::class.java]
+                app.open(draft)
+            }
+            try {
+                withTimeout(20000) { while (app.pending) delay(50) }
+                assertEquals(draft, app.hosts.single { it.id == draft.id })
+                val check = checkNotNull(app.pinCheck)
+                assertEquals(host.fingerprint, check.second.actual)
+                val trusted = draft.copy(fingerprint = check.second.actual)
+                scenario.onActivity { app.open(trusted) }
+                withTimeout(20000) { while (app.pending) delay(50) }
+                assertNull(app.session)
+                assertTrue(app.notice, app.notice.startsWith("SSH connected"))
+                scenario.onActivity { activity ->
+                    val saved = Workspace(activity.application)
+                    assertEquals(trusted, saved.hosts.single { it.id == draft.id })
+                    saved.restoreRemote()
+                    assertFalse(saved.pending)
+                }
+            } finally {
+                scenario.onActivity { app.forget(draft) }
+            }
         }
     }
 

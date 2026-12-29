@@ -259,6 +259,13 @@ fun Context.openUrl(link: String) {
     }
 }
 
+@Composable fun DeviceKeyInfo(app: Workspace) {
+    val context = LocalContext.current
+    LaunchedEffect(app) { app.publicKey() }
+    Sub("This installation uses one device key for all remotes. Add the public key to ~/.ssh/authorized_keys on each host.")
+    OutlinedButton({ context.copyValue(app.deviceKey) }, enabled = app.deviceKey.isNotEmpty()) { Text("Copy public key") }
+}
+
 @Composable fun HostForm(app: Workspace, original: Host, close: () -> Unit) {
     var nickname by remember { mutableStateOf(original.nickname) }
     var address by remember { mutableStateOf(original.address) }
@@ -270,11 +277,9 @@ fun Context.openUrl(link: String) {
     var imported by remember { mutableStateOf(original.imported) }
     var secret by remember { mutableStateOf("") }
     var reset by remember { mutableStateOf(false) }
-    val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { app.importKey(original.id, it) { imported = true } }
     }
-    LaunchedEffect(original.id) { app.publicKey(original.id) }
     Panel("SSH connection", close, secure = imported) {
         Field(nickname, "Remote name (optional)") { nickname = it }
         Field(address, "Host or IP") { address = it.trim() }
@@ -288,14 +293,12 @@ fun Context.openUrl(link: String) {
         if (imported) {
             Field(secret, "Key passphrase (never saved)", secret = true) { secret = it }
             Sub("Imported key bytes are encrypted using Android Keystore.")
-        } else {
-            Sub("Add this device’s public key to authorized_keys on the host.")
-            OutlinedButton({ context.copyValue(app.deviceKey) }, enabled = app.deviceKey.isNotEmpty()) { Text("Copy public key") }
-        }
+        } else DeviceKeyInfo(app)
         Field(read, "Readable directory on host (optional)") { read = it }
         Field(upload, "Upload folder override (optional)") { upload = it }
         Sub("Leave both blank to read project files and create $UPLOAD_FOLDER inside the remote Codex home on first upload. Overrides use absolute paths.")
         Field(command, "Codex executable on host") { command = it }
+        Sub("If SSH cannot find codex, the app also tries ~/.local/bin/codex. Enter an absolute path to override.")
         if (original.fingerprint.isNotBlank()) {
             Sub(original.fingerprint)
             Line { Checkbox(reset, { reset = it }); Sub("Verify a replacement host key") }
@@ -303,11 +306,13 @@ fun Context.openUrl(link: String) {
         Button({
             val pin = if (address != original.address || port != original.port.toString() || reset) "" else original.fingerprint
             app.open(original.copy(nickname = nickname.trim(), address = address, user = user.trim(), port = port.toInt(), root = read.trim(),
-                upload = upload.trim(), launcher = command.trim(), imported = imported, fingerprint = pin), secret.toByteArray())
+                upload = upload.trim(), launcher = command.trim().ifBlank { "codex" }, imported = imported, fingerprint = pin,
+                legacyDeviceKey = original.legacyDeviceKey && !imported && pin.isNotBlank() && user.trim() == original.user),
+                secret.toByteArray())
             secret = ""
             close()
         }, Modifier.fillMaxWidth(), enabled = address.isNotBlank() && user.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535) {
-            Text("Connect and save")
+            Text("Save and connect")
         }
     }
 }

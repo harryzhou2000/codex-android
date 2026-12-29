@@ -8,11 +8,33 @@ import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.UserInfo
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 
 const val UPLOAD_FOLDER = ".android-uploads"
+internal const val USER_CODEX = "~/.local/bin/codex"
+
+// Only classify startup failures. Keep stderr out of the WebSocket stream,
+// the UI and persistent logs, even if a shell emits sensitive diagnostics.
+internal class ProxyDiagnostics : OutputStream() {
+    private val prefix = ByteArrayOutputStream()
+    @Synchronized override fun write(value: Int) {
+        if (prefix.size() < 1024) prefix.write(value)
+    }
+    @Synchronized override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        prefix.write(bytes, offset, minOf(length, 1024 - prefix.size()))
+    }
+    @Synchronized fun missingCommand(exit: Int): Boolean {
+        val error = prefix.toString("UTF-8").lowercase()
+        return exit == 127 || "command not found: codex" in error || "codex: command not found" in error ||
+            "codex: not found" in error || "bin/codex: not found" in error ||
+            "no such file or directory: " in error && error.trimEnd().endsWith("/codex") ||
+            "'codex' is not recognized" in error
+    }
+}
 
 class HostCheck(val actual: String, val changed: Boolean) : Exception("Verify SSH server fingerprint")
 data class Entry(val path: String, val folder: Boolean, val size: Long = 0)
@@ -92,6 +114,7 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     private val ssh = JSch()
     private val session: Session = ssh.getSession(host.user, host.address, host.port)
     private var channel: ChannelExec? = null
+    private var launcher = host.launcher.ifBlank { "codex" }
     lateinit var wire: Wire
         private set
     var experimental = true
@@ -120,17 +143,32 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
 
     private suspend fun initialize(optIn: Boolean): Json {
         experimental = optIn
-        val launcher = host.launcher
-        require(launcher.matches(Regex("""[a-zA-Z0-9_./:\\-]+""")) && !launcher.startsWith("-")) {
+        require(launcher == USER_CODEX || launcher.matches(Regex("""[a-zA-Z0-9_./:\\-]+""")) && !launcher.startsWith("-")) {
             "Use codex or an executable path without spaces"
         }
         val exec = session.openChannel("exec") as ChannelExec
         channel = exec
         exec.setPty(false)
+        val diagnostics = ProxyDiagnostics()
+        exec.setErrStream(diagnostics)
         exec.setCommand("$launcher app-server proxy")
         wire = Wire(exec.inputStream, exec.outputStream)
         exec.connect(12_000)
-        return wire.initialize(optIn).also { result ->
+        val result = try {
+            wire.initialize(optIn)
+        } catch (e: ProxyUnavailable) {
+            if (diagnostics.missingCommand(exec.exitStatus)) {
+                if (launcher == "codex") {
+                    wire.close()
+                    exec.disconnect()
+                    launcher = USER_CODEX
+                    return initialize(optIn)
+                }
+                error("SSH connected but couldn't find Codex. Set the absolute Codex executable path in Manage remotes.")
+            }
+            error("SSH connected but the Codex proxy didn't open. Check '$launcher app-server daemon version' under this SSH login. If stopped, run '$launcher app-server daemon start'.")
+        }
+        return result.also {
             val home = RemotePath.grantable(result.str("codexHome"))
             if (host.upload.isBlank() && home != null) uploadDirectory = RemotePath.native("$home/$UPLOAD_FOLDER")
         }

@@ -21,12 +21,12 @@ internal suspend fun Wire.readAccount() =
     RemoteAccount.from(call("account/read", obj("refreshToken" to false)))
 
 class Workspace(app: Application) : AndroidViewModel(app) {
-    val keys = Keys(app)
     private val prefs = app.getSharedPreferences("workspace", 0)
     private val storage = File(app.noBackupFilesDir, "hosts")
     private val resolver = app.contentResolver
     var accent by mutableIntStateOf(prefs.getInt("accent", 0))
     var hosts by mutableStateOf(JSONArray(prefs.getString("hosts", "[]")).objects().map(Host::from))
+    val keys = Keys(app, hosts)
     var cacheLimit by mutableLongStateOf(prefs.getLong("cacheLimit", DEFAULT_CACHE_BYTES))
         private set
     var cacheRevision by mutableIntStateOf(0)
@@ -78,8 +78,18 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         prefs.edit().putInt("accent", i).apply()
     }
     private fun persist(host: Host) {
+        val previous = hosts.find { it.id == host.id }
+        val edit = prefs.edit()
+        if (previous == null || previous.address != host.address || previous.port != host.port ||
+            previous.user != host.user || previous.fingerprint != host.fingerprint) {
+            // Never relabel another login's offline history or auto-connect to
+            // an untested endpoint. Success below sets both mappings again.
+            edit.remove(host.id.digest())
+            if (prefs.getString("launchRemote", null) == host.id || !prefs.contains("launchRemote"))
+                edit.putString("launchRemote", "")
+        }
         hosts = listOf(host) + hosts.filterNot { it.id == host.id }
-        prefs.edit().putString("hosts", JSONArray(hosts.map(Host::json)).toString()).apply()
+        edit.putString("hosts", JSONArray(hosts.map(Host::json)).toString()).apply()
     }
     fun forget(host: Host) {
         if (host.id == session?.host?.id) disconnect()
@@ -97,9 +107,8 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         try { action() } catch (e: CancellationException) { throw e }
         catch (e: Exception) { notice = e.display() }
     }
-    fun publicKey(id: String) {
-        deviceKey = ""
-        task { deviceKey = withContext(Dispatchers.IO) { keys.publicLine(id) } }
+    fun publicKey() {
+        if (deviceKey.isBlank()) task { deviceKey = withContext(Dispatchers.IO) { keys.publicLine() } }
     }
     fun importKey(id: String, uri: Uri, done: () -> Unit) = task {
         withContext(Dispatchers.IO) {
@@ -124,6 +133,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             var remote: Remote? = null
             try {
                 require(host.port in 1..65535 && host.user.isNotBlank() && host.address.isNotBlank())
+                if (!offline) persist(host)
                 val result = withContext(Dispatchers.IO) {
                     if (offline) null else Remote(host) { keys.attach(it, host, password) }.also { remote = it }.connect()
                 }
@@ -136,7 +146,6 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 val vault = withContext(Dispatchers.IO) { Vault(storage.resolve(profile).resolve(scope), cacheLimit).also { it.resize(cacheLimit) } }
                 val opened = SessionState(this@Workspace, host, remote, vault, result?.str("platformOs").orEmpty(), owner, result?.str("codexHome"))
                 session = opened
-                if (!offline) persist(host)
                 prefs.edit().putString("launchRemote", if (offline) "" else host.id).apply()
                 opened.load()
                 remote = null

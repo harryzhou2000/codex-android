@@ -201,7 +201,7 @@ private val composeIcon = ImageVector.Builder("Compose", 24.dp, 24.dp, 24f, 24f)
         TextButton({ manage = false; app.sample() }) { Text("Try the offline reader") }
     }
     edit?.let { h -> HostForm(app, h) { edit = null } }
-    remove?.let { h -> Confirm("Forget ${h.title}?", "Remove the key, offline files and history from this device. Revoke the public key on the host separately.", "Forget", { remove = null }) {
+    remove?.let { h -> Confirm("Forget ${h.title}?", "Remove this profile, its imported key, offline files and history. The shared device key stays on this device. Revoke access on this host separately.", "Forget", { remove = null }) {
         app.forget(h); remove = null; manage = false
     } }
     password?.let { h ->

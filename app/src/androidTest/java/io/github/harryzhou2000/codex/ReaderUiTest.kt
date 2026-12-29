@@ -160,6 +160,89 @@ class ReaderUiTest {
         ui.runOnIdle { app.session!!.online = false }
     }
 
+    @Test fun migrateAndRetainDeviceKeyAcrossRemotes() {
+        val token = java.util.UUID.randomUUID().toString()
+        val context = object : android.content.ContextWrapper(ui.activity) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("$token-$name", mode)
+        }
+        val prefs = context.getSharedPreferences("wrapped-keys", 0)
+        val first = Host("first-$token", "one", 22, "me", "pin", legacyDeviceKey = true)
+        val second = first.copy(id = "second-$token", address = "two")
+        val fresh = first.copy(id = "fresh-$token", address = "three", legacyDeviceKey = false)
+        fun seed(host: Host): String {
+            prefs.edit().putString("device-key-alias", "remote.${host.id}").commit()
+            return Keys(context).publicLine()
+        }
+        fun identities(keys: Keys, host: Host): List<String> {
+            val ssh = com.jcraft.jsch.JSch()
+            keys.attach(ssh, host, byteArrayOf())
+            return ssh.identityRepository.identities.map { it.publicKeyBlob.base64() }
+        }
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        try {
+            val primary = seed(first)
+            val fallback = seed(second)
+            assertNotEquals(primary, fallback)
+            prefs.edit().clear().commit()
+            val keys = Keys(context, listOf(first, second))
+            assertEquals(primary, keys.publicLine())
+            val blob = primary.split(' ')[1]
+            assertEquals(listOf(blob), identities(keys, first))
+            assertEquals(listOf(blob, fallback.split(' ')[1]), identities(keys, second))
+            assertEquals(listOf(blob), identities(keys, fresh))
+            assertFalse(store.containsAlias("remote.${fresh.id}"))
+            keys.delete(first.id)
+            val restarted = Keys(context, listOf(second))
+            assertEquals(primary, restarted.publicLine())
+            restarted.delete(second.id)
+            assertFalse(store.containsAlias("remote.${second.id}"))
+            assertEquals(listOf(blob), identities(restarted, fresh))
+        } finally {
+            for (host in listOf(first, second, fresh)) store.deleteEntry("remote.${host.id}")
+            context.deleteSharedPreferences("$token-wrapped-keys")
+        }
+    }
+
+    @Test fun failedSetupKeepsProfileAndDeviceKey() {
+        val app = ui.runOnIdle { ViewModelProvider(ui.activity)[Workspace::class.java] }
+        val name = "Offline fixture"
+        ui.onNodeWithContentDescription("More options").performClick()
+        ui.onNodeWithText("Add remote").performClick()
+        fun fill(label: String, input: String) {
+            ui.onNode(hasSetTextAction() and hasText(label)).performScrollTo().performTextReplacement(input)
+        }
+        fill("Remote name (optional)", name)
+        fill("Host or IP", "127.0.0.1")
+        fill("Port", "1")
+        fill("Username", "test")
+        ui.waitUntil(8000) { app.deviceKey.isNotBlank() }
+        val key = app.deviceKey
+        ui.onNodeWithText("Save and connect").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        ui.waitUntil(20000) { !app.pending && app.notice.isNotBlank() }
+        val host = app.hosts.single { it.title == name }
+        try {
+            assertEquals("", host.fingerprint)
+            assertEquals(1, host.port)
+            val reopened = ui.runOnIdle { Workspace(ui.activity.application) }
+            assertEquals(host, reopened.hosts.single { it.id == host.id })
+            assertEquals(key, reopened.keys.publicLine())
+            ui.onNodeWithText("OK").performClick()
+            ui.onNodeWithText(name).assertExists()
+            ui.onNodeWithContentDescription("More options").performClick()
+            ui.onNodeWithText("Manage remotes").performClick()
+            ui.onNodeWithContentDescription("Edit remote").performClick()
+            ui.onNodeWithText("127.0.0.1").assertExists()
+            ui.onNodeWithContentDescription("Close").performClick()
+        } finally {
+            ui.runOnIdle { app.forget(host) }
+        }
+        ui.onNodeWithContentDescription("More options").performClick()
+        ui.onNodeWithText("Options").performClick()
+        ui.onNodeWithText("Copy public key").performScrollTo()
+        checkCopy(key, "Copy public key")
+    }
+
     @Test fun homeAndOptions() {
         val app = ui.runOnIdle { ViewModelProvider(ui.activity)[Workspace::class.java] }
         val original = app.cacheLimit

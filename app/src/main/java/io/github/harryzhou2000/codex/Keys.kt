@@ -59,15 +59,34 @@ class DeviceIdentity(private val alias: String, private val publicKey: ECPublicK
     }
 }
 
-class Keys(context: Context) {
+class Keys(context: Context, private val previousHosts: List<Host> = emptyList()) {
+    private companion object {
+        const val SHARED_ALIAS = "device-key-alias"
+        const val DEVICE = "codex.device"
+        val creationLock = Any()
+    }
     private val store get() = KeyStore.getInstance(STORE).apply { load(null) }
     private val prefs = context.getSharedPreferences("wrapped-keys", Context.MODE_PRIVATE)
-    private fun alias(id: String) = "remote.$id"
+    private fun legacy(id: String) = "remote.$id"
     private fun wrap(id: String) = "wrap.$id"
 
-    @Synchronized fun identity(id: String): DeviceIdentity {
-        val name = alias(id)
+    // Keystore signing keys cannot be exported or renamed. Adopt the most
+    // recently used saved device key in place and remember that choice once.
+    private fun deviceAlias(keys: KeyStore): String {
+        prefs.getString(SHARED_ALIAS, null)?.let { return it }
+        val selected = previousHosts.firstOrNull {
+            it.legacyDeviceKey && !it.imported && keys.containsAlias(legacy(it.id))
+        }?.let { legacy(it.id) } ?: DEVICE
+        check(prefs.edit().putString(SHARED_ALIAS, selected).commit()) { "Unable to save the device key selection" }
+        return selected
+    }
+
+    private fun identity(keys: KeyStore, name: String) =
+        DeviceIdentity(name, keys.getCertificate(name).publicKey as ECPublicKey, keys.getKey(name, null) as PrivateKey)
+
+    private fun deviceIdentity(): DeviceIdentity = synchronized(creationLock) {
         val keys = store
+        val name = deviceAlias(keys)
         if (!keys.containsAlias(name)) {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, STORE).apply {
                 initialize(KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_SIGN)
@@ -76,9 +95,9 @@ class Keys(context: Context) {
                 generateKeyPair()
             }
         }
-        return DeviceIdentity(name, keys.getCertificate(name).publicKey as ECPublicKey, keys.getKey(name, null) as PrivateKey)
+        identity(keys, name)
     }
-    fun publicLine(id: String) = "$ALGORITHM ${identity(id).publicKeyBlob.base64()} codex-android"
+    fun publicLine() = "$ALGORITHM ${deviceIdentity().publicKeyBlob.base64()} codex-android"
 
     fun import(id: String, bytes: ByteArray) {
         try {
@@ -99,7 +118,15 @@ class Keys(context: Context) {
     fun attach(ssh: JSch, host: Host, passphrase: ByteArray) {
         try {
             if (!host.imported) {
-                ssh.addIdentity(identity(host.id), null)
+                val shared = deviceIdentity()
+                ssh.addIdentity(shared, null)
+                // Older profiles can still log in while their authorized_keys
+                // files are migrated. Never create another per-profile pair.
+                val old = legacy(host.id)
+                if (host.legacyDeviceKey && host.fingerprint.isNotBlank() && old != shared.name) {
+                    val keys = store
+                    if (keys.containsAlias(old)) ssh.addIdentity(identity(keys, old), null)
+                }
                 return
             }
             val data = Base64.getDecoder().decode(requireNotNull(prefs.getString(host.id, null)))
@@ -113,8 +140,12 @@ class Keys(context: Context) {
         } finally { passphrase.fill(0) }
     }
 
-    fun delete(id: String) {
+    fun delete(id: String) = synchronized(creationLock) {
         prefs.edit().remove(id).apply()
-        listOf(alias(id), wrap(id)).forEach { if (store.containsAlias(it)) store.deleteEntry(it) }
+        val keys = store
+        val shared = deviceAlias(keys)
+        for (name in listOf(legacy(id), wrap(id))) {
+            if (name != shared && keys.containsAlias(name)) keys.deleteEntry(name)
+        }
     }
 }

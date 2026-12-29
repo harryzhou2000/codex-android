@@ -48,16 +48,19 @@ fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
 data class Host(
     val id: String, val address: String, val port: Int, val user: String,
     val fingerprint: String, val root: String = "", val upload: String = "",
-    val launcher: String = "codex", val imported: Boolean = false, val nickname: String = ""
+    val launcher: String = "codex", val imported: Boolean = false, val nickname: String = "",
+    val legacyDeviceKey: Boolean = false
 ) {
     val title get() = nickname.ifBlank { address }
     val display get() = "$user@$address"
     fun json() = obj("id" to id, "address" to address, "port" to port, "user" to user,
-        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported, "nickname" to nickname)
+        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported,
+        "nickname" to nickname, "legacyDeviceKey" to legacyDeviceKey)
     companion object {
         fun from(o: Json) = Host(o.getString("id"), o.getString("address"), o.getInt("port"),
             o.getString("user"), o.str("pin"), o.str("root"), o.str("upload"),
-            o.str("launcher", "codex"), o.optBoolean("imported"), o.str("nickname"))
+            o.str("launcher", "codex"), o.optBoolean("imported"), o.str("nickname"),
+            o.optBoolean("legacyDeviceKey", !o.optBoolean("imported")))
     }
 }
 

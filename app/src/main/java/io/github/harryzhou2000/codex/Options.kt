@@ -79,6 +79,10 @@ import kotlinx.coroutines.withContext
             HorizontalDivider()
             Title("Appearance")
             AccentPicker(app)
+            HorizontalDivider()
+            Title("SSH device key")
+            DeviceKeyInfo(app)
+            Sub("Forgetting a remote keeps the device key. Uninstalling the app removes it.")
             if (state != null && !state.demo) {
                 HorizontalDivider()
                 Title("Remote files")
