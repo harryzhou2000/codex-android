@@ -81,7 +81,7 @@ fun Context.copyValue(value: String) {
     Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
 }
 fun Context.openUrl(link: String) {
-    val uri = Uri.parse(link)
+    val uri = Uri.parse(link).normalizeScheme()
     if (uri.scheme in listOf("http", "https")) {
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)) }
             .onFailure { copyValue(link) }
@@ -138,9 +138,14 @@ fun Context.openUrl(link: String) {
     }
 }
 
-@Composable fun Confirm(title: String, message: String, label: String, close: () -> Unit, accept: () -> Unit) {
+@Composable fun Confirm(title: String, message: String, label: String, close: () -> Unit,
+                        link: String? = null, accept: () -> Unit) {
+    val context = LocalContext.current
     AlertDialog(onDismissRequest = close, title = { Text(title) }, text = {
-        Text(message, Modifier.verticalScroll(rememberScrollState())) },
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text(message)
+            if (link != null) TextButton({ context.copyValue(link) }) { Text("Copy link") }
+        } },
         confirmButton = { TextButton(accept) { Text(label) } },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
@@ -182,11 +187,15 @@ fun Context.openUrl(link: String) {
                 }
                 if (session != null) key(session) {
                     session.download?.let { DownloadFile(session, it) }
-                    app.viewer?.let { Viewer(session, it) }
+                    app.viewer?.let { opened ->
+                        val primary = opened.parent ?: opened
+                        key(primary) { Viewer(session, primary) }
+                        if (opened.parent != null) key(opened) { Viewer(session, opened) }
+                    }
                     session.folderRequest?.let { request ->
                         Confirm("Read host folder?",
                             "${session.host.display}\n${RemotePath.native(request.path)}\n\nRemember this folder and its subfolders for this host and account. Revoke access in Options. Cached files remain available.",
-                            "Allow folder", session::dismissFolder, request.accept)
+                            "Allow folder", session::dismissFolder, accept = request.accept)
                     }
                 }
             }
@@ -213,8 +222,8 @@ fun Context.openUrl(link: String) {
             }
             if (app.linkPrompt.isNotEmpty()) Confirm("Forward host port?",
                 "${app.session?.host?.display}\n${app.linkPrompt}\n\nOther phone apps can use this loopback port until you stop it, switch off the screen or disconnect. It expires after 10 minutes. HTTPS may require the original hostname.",
-                "Forward", { app.linkPrompt = "" }) { app.session?.relay(app.linkPrompt); app.linkPrompt = "" }
-            if (app.external.isNotEmpty()) Confirm("Open in browser?", app.external, "Open", { app.external = "" }) {
+                "Forward", { app.linkPrompt = "" }, app.linkPrompt) { app.session?.relay(app.linkPrompt); app.linkPrompt = "" }
+            if (app.external.isNotEmpty()) Confirm("Open in browser?", app.external, "Open", { app.external = "" }, app.external) {
                 context.openUrl(app.external)
                 app.external = ""
             }

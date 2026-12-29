@@ -195,7 +195,22 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 }
 
 fun Exception.display() = (message ?: javaClass.simpleName).take(400)
-data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false)
+// Keep the original URL (including escapes and fragments) separate from the
+// normalized host path used for SFTP, cache keys and document-relative links.
+internal fun sourceLink(ref: String, path: String?): String? {
+    if (ref.isBlank() || ref.startsWith("image-ref:") || ref.startsWith("sample:") ||
+        ref.startsWith("data:", true)) return null
+    if (ref.startsWith("http://", true) || ref.startsWith("https://", true) ||
+        ref.startsWith("file:///", true)) return ref
+    if (path.isNullOrBlank()) return null
+    if ((ref.startsWith('/') && ref.getOrNull(2) != ':') || ref.getOrNull(1) == ':') return ref
+    val hostPath = if (path.getOrNull(2) == ':') path.drop(1) else path
+    val suffix = ref.indexOfAny(charArrayOf('?', '#')).takeIf { it >= 0 && ref != path }?.let { ref.substring(it) }.orEmpty()
+    return Uri.encode(hostPath, "/:") + suffix
+}
+
+data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false,
+                  val link: String? = sourceLink(origin, origin), val parent: Opened? = null)
 
 class SessionState(
     val app: Workspace, val host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
@@ -245,6 +260,11 @@ class SessionState(
     private val folderLock = Mutex()
     private val folders get() = projects.defaultFolders(fileProject ?: chat?.row, host, initialHome) + extraFolders
     fun readable(path: String) = remote?.readRoot(path, folders) != null
+    // A relative link in a report must not silently expose another project's
+    // cached files. Previously saved manifests remain usable while offline.
+    internal fun canPreview(path: String, dir: String): Boolean = if (online) readable(path) else
+        RemotePath.within(dir, path) || folders.any { RemotePath.within(it, path) } ||
+            RemotePath.grantable(host.root)?.let { RemotePath.within(it, path) } == true
     private suspend fun updateFolders(change: (Set<String>) -> Set<String>) {
         folderLock.withLock {
             val next = change(extraFolders)
@@ -652,8 +672,9 @@ class SessionState(
         dropConnection()
         scope.cancel()
     }
-    fun show(asset: Asset, origin: String = "", refresh: Boolean = false, play: Boolean = false) {
-        app.viewer = Opened(asset, origin, if (refresh) System.nanoTime() else 0, play)
+    fun show(asset: Asset, origin: String = "", refresh: Boolean = false, play: Boolean = false,
+             link: String? = sourceLink(origin, origin), parent: Opened? = null) {
+        app.viewer = Opened(asset, origin, if (refresh) System.nanoTime() else 0, play, link, parent)
     }
 
     fun resolve(ref: String, cwd: String): String {
@@ -664,7 +685,7 @@ class SessionState(
             else -> ref
         }
         val decoded = Uri.decode(local.substringBefore('#').substringBefore('?'))
-        return RemotePath.join(cwd, decoded)
+        return RemotePath.resolveLink(cwd, decoded)
     }
 
     suspend fun fetch(ref: String, cwd: String, id: String, force: Boolean = false,
@@ -709,21 +730,34 @@ class SessionState(
 
     var download by mutableStateOf<Asset?>(null)
 
-    fun link(ref: String, base: String, id: String = "", force: Boolean = false,
+    fun link(ref: String, base: String, id: String = "", force: Boolean = false, fromReport: Boolean = false,
              onLoaded: ((Asset) -> Unit)? = null) {
         if (runCatching { LocalUrl.parse(ref) }.isSuccess) { app.linkPrompt = ref; return }
-        if (ref.startsWith("https://") || ref.startsWith("http://")) { app.external = ref; return }
+        if (ref.startsWith("https://", true) || ref.startsWith("http://", true)) { app.external = ref; return }
+        val current = app.viewer
         app.transfer("Opening file") {
             val path = resolve(ref, base)
             fun display(asset: Asset) {
-                if (onLoaded != null) onLoaded(asset) else show(asset, path, force)
+                if (current !== app.viewer) return
+                // Keep the report alive under a full-size image or player so
+                // closing it returns to the same scroll position.
+                val parent = when {
+                    fromReport && asset.mime !in setOf("text/html", "text/markdown") -> current
+                    force -> current?.parent
+                    else -> null
+                }
+                if (onLoaded != null) onLoaded(asset)
+                else show(asset, path, force, link = sourceLink(ref, path), parent = parent)
             }
             if (!force) {
-                val cached = withContext(Dispatchers.IO) { vault.lookup(path) }
+                val cached = withContext(Dispatchers.IO) {
+                    val saved = if (fromReport && current != null) vault.lookup(current.manifestKey(path)) else null
+                    saved ?: vault.lookup(path)
+                }
                 if (cached != null) { display(cached); return@transfer }
             }
             if (online && !path.startsWith("image-ref:") && !readable(path)) {
-                requestFolder(path.substringBeforeLast('/', "")) { link(ref, base, id, force, onLoaded) }
+                requestFolder(path.substringBeforeLast('/', "")) { link(ref, base, id, force, fromReport, onLoaded) }
                 return@transfer
             }
             try {

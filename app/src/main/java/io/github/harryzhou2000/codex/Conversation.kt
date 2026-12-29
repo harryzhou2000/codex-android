@@ -333,7 +333,7 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
                             menu = false
                             state.job {
                                 val file = withContext(Dispatchers.IO) { state.vault.document(message.text, "message.md") }
-                                state.show(file, chat.row.cwd + "/message.md")
+                                state.show(file, chat.row.cwd + "/message.md", link = null)
                             }
                         })
                         if (state.online && message.turn.isNotEmpty() && message.turn != chat.active)

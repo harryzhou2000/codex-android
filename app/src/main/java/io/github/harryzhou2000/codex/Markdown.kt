@@ -265,7 +265,7 @@ private val headings = listOf(24 to 31, 21 to 28, 18 to 25, 17 to 24, 16 to 23, 
                         val asset = withContext(Dispatchers.IO) {
                             state.vault.document(block.source, if (language == "html") "preview.html" else "preview.md")
                         }
-                        state.show(asset, chat.row.cwd + "/inline")
+                        state.show(asset, chat.row.cwd + "/inline", link = null)
                     }
                 }) { Text("Preview") }
                 TextButton({ context.copyValue(block.source); copied = true }) {

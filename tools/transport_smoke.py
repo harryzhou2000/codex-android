@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 import wave
+import struct
+import zlib
 import re
 import xml.etree.ElementTree as ET
 
@@ -43,6 +45,26 @@ def test(method, **kwargs):
     print(out, flush=True)
     if "OK (1 test)" not in out:
         raise RuntimeError(method)
+
+
+def gallery(root):
+    """A linked report larger than 24 MiB with repeated and cross-directory images."""
+    site = root / "reports" / "site"
+    frames = root / "frames"
+    site.mkdir(parents=True)
+    frames.mkdir()
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 320, 8, 2, 0, 0, 0))
+    for i in range(91):
+        pixels = (b"\x00" + bytes([i, 100, 150]) * 320) * 320
+        png = b"\x89PNG\r\n\x1a\n" + header + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b"")
+        (frames / f"{i}.png").write_bytes(png)
+    (root.parent / "outside.png").write_bytes(png)
+    (site / "index.html").write_text("".join(
+        f'<a href="../../frames/{i % 91}.png"><img src="../../frames/{i % 91}.png"></a>' for i in range(98)))
 
 
 def preview(tunnel, pin, clip):
@@ -88,6 +110,7 @@ def preview(tunnel, pin, clip):
         find("Second photo")
         find("Cold report", True)
         find("Source")
+        find("Copy link")
         find("Close viewer", True)
         find("Other report", True)
         find("Read host folder?")
@@ -107,6 +130,7 @@ def preview(tunnel, pin, clip):
         find("Download file")
         find("Expand file", True, last=True)
         find(clip.name)
+        find("Copy link")
         find("Download", True)
         find("Save", True)
         find("Close viewer", True)
@@ -249,6 +273,10 @@ async def main():
                         with external_writer(os.getenv("CODEX_TEST_OWNER", args.codex), home):
                             await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), clip)
                         return
+                    if args.media:
+                        gallery(Path(root) / "files")
+                        await asyncio.to_thread(test, "gallery", sshPort=tunnel, pin=server.get_fingerprint(),
+                                                galleryRoot=prefix.decode() + "/files")
                     await asyncio.to_thread(test, "exercise", sshPort=tunnel, echoPort=port,
                                             pin=server.get_fingerprint(), sandbox=int(bool(options) or args.wsl),
                                             mediaRoot=prefix.decode() + "/files", pagePort=args.local_page or 0,

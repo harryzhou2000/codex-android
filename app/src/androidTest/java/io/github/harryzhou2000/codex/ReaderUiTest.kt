@@ -33,6 +33,12 @@ class ReaderUiTest {
     private fun waitFor(matcher: SemanticsMatcher) {
         ui.waitUntil(10000) { ui.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
     }
+    private fun checkCopy(expected: String, label: String = "Copy link") {
+        waitFor(hasText(label))
+        ui.onAllNodesWithText(label).onLast().performClick()
+        val clipboard = ui.activity.getSystemService(android.content.ClipboardManager::class.java)
+        ui.waitUntil(3000) { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == expected }
+    }
 
     private fun snapshot(name: String) {
         if (InstrumentationRegistry.getArguments().getString("screenshots") != "1") return
@@ -92,6 +98,7 @@ class ReaderUiTest {
         snapshot("markdown")
         ui.onNodeWithText("Open report").performClick()
         waitFor(hasContentDescription("Close viewer"))
+        checkCopy("/example/report.html")
         ui.onNodeWithContentDescription("Close viewer").performClick()
         val code = "### Verify the build\n\n1. Open the project directory.\n2. Run the checks below.\n\n" +
             "```kotlin\nval cached = cache.find(digest)\nif (cached != null) {\n    player.open(cached)\n}\n```\n\n" +
@@ -370,16 +377,81 @@ class ReaderUiTest {
         }
     }
 
+    private fun web(view: View): android.webkit.WebView? {
+        if (view is android.webkit.WebView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) {
+            web(view.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
+    @Test fun copyExternalAndForwardedLinks() {
+        val state = start().state
+        val local = "http://localhost:2017/a%20b?x=42#part"
+        for (url in listOf("https://example.org/page?a=1&b=2#section", local)) {
+            ui.runOnIdle { state.link(url, "") }
+            checkCopy(url)
+            ui.onNodeWithText("Cancel").performClick()
+        }
+        val target = LocalUrl.parse(local)
+        ui.runOnIdle { state.forward = target to 12345 }
+        ui.onNodeWithText("Copy URL").performClick()
+        checkCopy(target.forwarded(12345), "Copy phone URL")
+        ui.onNodeWithText("Copy URL").performClick()
+        checkCopy(local, "Copy original link")
+        ui.runOnIdle { state.forward = null }
+    }
+
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun galleryImageOpensAndReturnsToReport() {
+        val state = start().state
+        val dir = "/example/review/site"
+        val path = "/example/results/one #2.png"
+        val ref = "../../results/one%20%232.png?rev=3#detail"
+        val markup = """<style>body{margin:0}img{display:block;width:100%;height:220px}</style>
+            <a href="$ref"><img src="$ref"></a>""" + "<p>Details</p>".repeat(100)
+        val report = state.vault.document(markup, "gallery.html")
+        val bytes = ByteArrayOutputStream().also {
+            val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(Color.MAGENTA)
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        val photo = state.vault.ingest(bytes.inputStream(), path)
+        state.vault.bind(path, photo)
+        state.vault.bind("/private/hidden.png", photo)
+        val opened = Opened(report, "$dir/gallery.html")
+        assertNull(runBlocking { ReportResources(state, opened).read("%2e%2e/../../private/hidden.png") })
+        assertEquals(path, state.resolve(ref, dir))
+        ui.runOnIdle { state.app.viewer = opened }
+        fun view() = android.view.inspector.WindowInspector.getGlobalWindowViews().firstNotNullOfOrNull(::web)
+        ui.waitUntil(15000) { ui.runOnUiThread { view()?.let { it.progress == 100 && it.contentHeight > 900 } == true } }
+        assertEquals(photo, state.vault.lookup("manifest/${report.digest}/$dir/$path"))
+        // Opening a pinned version must match the thumbnail even if the host
+        // path has since been rebound to a newer digest.
+        state.vault.bind(path, state.vault.document("new version", "replacement.txt"))
+        val original = ui.runOnUiThread { view()!! }
+        checkCopy("$dir/gallery.html")
+        val at = IntArray(2)
+        ui.runOnUiThread { original.getLocationOnScreen(at) }
+        val now = android.os.SystemClock.uptimeMillis()
+        for (action in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+            val event = android.view.MotionEvent.obtain(now, android.os.SystemClock.uptimeMillis(), action,
+                at[0] + 100f, at[1] + 90f, 0)
+            event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            InstrumentationRegistry.getInstrumentation().sendPointerSync(event)
+            event.recycle()
+        }
+        ui.waitUntil(8000) { state.app.viewer?.asset == photo }
+        checkCopy("/example/results/one%20%232.png?rev=3#detail")
+        ui.onAllNodesWithContentDescription("Close viewer").onLast().performClick()
+        ui.waitUntil(5000) { state.app.viewer == opened }
+        ui.runOnIdle { assertSame(original, view()) }
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+    }
+
     @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
     @Test fun offlineDocument() {
         val chat = start()
-        fun web(view: View): android.webkit.WebView? {
-            if (view is android.webkit.WebView) return view
-            if (view is ViewGroup) for (i in 0 until view.childCount) {
-                web(view.getChildAt(i))?.let { return it }
-            }
-            return null
-        }
         for ((name, content) in listOf("report.html" to "<h1>Report</h1>".repeat(30),
             "readme.md" to "# Offline heading\n\n".repeat(30))) {
             val asset = chat.state.vault.document(content, name)
@@ -467,6 +539,12 @@ class ReaderUiTest {
         waitFor(hasContentDescription("Second photo"))
         ui.onAllNodesWithContentDescription("Expand file").assertCountEquals(2)
         ui.onAllNodesWithContentDescription("Download file").assertCountEquals(2)
+        for ((i, name) in listOf("demo.mp4", "music.mp3").withIndex()) {
+            ui.onAllNodesWithContentDescription("Expand file")[i].performScrollTo().performClick()
+            checkCopy("/example/$name")
+            ui.onNodeWithContentDescription("Close viewer").performClick()
+            ui.waitUntil(5000) { chat.state.app.viewer == null }
+        }
         val first = ui.onNodeWithContentDescription("First photo").getUnclippedBoundsInRoot()
         val second = ui.onNodeWithContentDescription("Second photo").getUnclippedBoundsInRoot()
         assertEquals(first.top, second.top)

@@ -51,7 +51,14 @@ import androidx.compose.ui.unit.sp
         Line(Modifier.background(colors.primaryContainer).padding(start = 16.dp)) {
             Sub(link, Modifier.weight(1f).clickable { context.copyValue(link) })
             TextButton({ context.openUrl(link) }) { Text("Open") }
-            TextButton({ context.copyValue(link) }) { Text("Copy URL") }
+            Box {
+                var copy by remember(link) { mutableStateOf(false) }
+                TextButton({ copy = true }) { Text("Copy URL") }
+                DropdownMenu(copy, { copy = false }) {
+                    DropdownMenuItem({ Text("Copy phone URL") }, { context.copyValue(link); copy = false })
+                    DropdownMenuItem({ Text("Copy original link") }, { context.copyValue(target.url.toString()); copy = false })
+                }
+            }
             Glyph(IconSet.Close, "Stop forwarding") { state.stopRelay() }
         }
     }
@@ -130,7 +137,8 @@ fun Long.pretty() = when {
         LazyColumn(Modifier.fillMaxSize()) {
             items(state.entries.filter { it.path.cleanName().contains(query, true) }, key = { it.path }) { file ->
                 Line(Modifier.clickable {
-                    if (file.folder) navigate(file.path) else state.link(file.path, root, force = state.online)
+                    if (file.folder) navigate(file.path)
+                    else state.link(android.net.Uri.encode(file.path, "/:"), root, force = state.online)
                 }.padding(horizontal = 18.dp, vertical = 12.dp)) {
                     Icon(if (file.folder) IconSet.KeyboardArrowRight else IconSet.List, null,
                         Modifier.size(20.dp), if (file.folder) colors.primary else colors.onSurfaceVariant)

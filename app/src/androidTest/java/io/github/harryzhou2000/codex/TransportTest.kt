@@ -41,6 +41,53 @@ class TransportTest {
         }
         check(prefs.edit().remove("launchRemote").putString("hosts", updated.toString()).commit())
     }
+    @Test fun gallery() {
+        assumeTrue(args.containsKey("galleryRoot"))
+        val root = args.getString("galleryRoot")!!
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", args.getString("pin")!!, root)
+        val keys = Keys(context)
+        val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "gallery").toFile()
+        try {
+            runBlocking {
+                Remote(host) { keys.attach(it, host, byteArrayOf()) }.use { ssh ->
+                    val server = ssh.connect()
+                    val vault = Vault(cache)
+                    ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                        lateinit var session: SessionState
+                        val dir = "$root/reports/site"
+                        scenario.onActivity { activity ->
+                            val app = ViewModelProvider(activity)[Workspace::class.java]
+                            session = SessionState(app, host, ssh, vault, server.str("platformOs"))
+                            app.session = session
+                            session.link("$dir/index.html", "")
+                        }
+                        withTimeout(100_000) {
+                            while (session.app.viewer == null) {
+                                check(session.app.notice.isBlank()) { session.app.notice }
+                                delay(100)
+                            }
+                            val report = session.app.viewer!!.asset
+                            val page = Reader.page(vault.resolve(report)!!.readText(), false)
+                            assertEquals(91, page.resources.size)
+                            var total = 0L
+                            for (key in page.resources) {
+                                val path = session.resolve(page.refs.getValue(key), dir)
+                                val manifest = "manifest/${report.digest}/$dir/$path"
+                                while (vault.lookup(manifest) == null) delay(100)
+                                total += vault.lookup(manifest)!!.size
+                            }
+                            assertTrue(total > (24L shl 20))
+                            assertNull(ReportResources(session, session.app.viewer!!).read("../../../outside.png"))
+                        }
+                        scenario.onActivity { session.app.disconnect() }
+                    }
+                }
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test fun exercise() {
         val pin = args.getString("pin")
         assumeTrue(!pin.isNullOrBlank())

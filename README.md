@@ -2,7 +2,7 @@
 
 A lightweight Kotlin and Compose client for your own Codex sessions. Android connects over SSH and runs `codex app-server proxy` on the host. The proxy speaks WebSocket over the SSH channel to the shared daemon. Your Codex login, model provider, tools and running work stay on the host. No extra bridge, bundled browser or public app-server port is required.
 
-**Preview 0.1.5** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
+**Preview 0.1.6** targets Android 9 and newer. Select **Try the offline reader** before configuring a host. See [verification and compatibility](TESTING.md) for the tested combinations and gaps.
 
 ## Connect
 
@@ -59,7 +59,11 @@ Uploads are checked against their SHA-256 digest. Supported image and audio moda
 
 To send linked HTML or Markdown, select the document and its sibling files together. The upload keeps unique, safe filenames in a directory identified by the set of names and content digests. Relative links such as `./photo.jpg` then work online and from cache. The picker does not infer nested directories or automatically collect dependencies. Use the host file browser for existing directory trees. Absolute `file:///` document references resolve against the host's allowed files.
 
-Open a message as a document or select an HTML or Markdown file to use Android System WebView. Static previews use sanitized markup, a private asset origin, disabled JavaScript and blocked network access. Text previews are limited to 4 MiB and document resource fetching has a 24 MiB budget. Complex sites and arbitrary CSS dependencies may be incomplete.
+Open a message as a document or select an HTML or Markdown file to use Android System WebView. Static previews use sanitized markup, a private asset origin, disabled JavaScript and blocked network access. Relative references such as `../../frames/one.png` resolve against the document directory. Automatic reads still require an approved host path and a matching canonical SFTP path. Tap a picture or choose **Open video** or **Open audio** to use the native viewer. Closing it returns to the same position in the report.
+
+Reports open while embedded resources load. Repeated references share a download. Ordinary links wait for a tap. The reader accepts 4 MiB of text and up to 2,048 distinct destinations. New automatic resource transfers per report are limited to the smaller of 256 MiB and the cache budget. The reader counts unavailable resources. You can open an individual file to check folder access or load it separately. Complex sites and arbitrary CSS dependencies may be incomplete.
+
+Choose **Copy link** beside **Download** for an opened document, image, audio clip, video or other file. Relative links copy as absolute host paths. A browser or port-forwarding prompt also offers **Copy link**. On an active forward, **Copy URL** offers the original host URL and the temporary phone URL. Synthetic message previews and embedded bytes without a source link have no URL to copy.
 
 The app stores SHA-256 blobs within a host and account scope, with a default **4 GiB** budget per remote account. Change **⋮ → Options → File cache** to 1, 2, 4, 8 or 16 GiB, or enter 64 to 1,048,576 MiB. The setting applies to the active cache and to other caches when opened. Shrinking the limit evicts least recently used files first. Pinned files, open media and draft attachments stay protected and can exceed the new limit. History snapshots and metadata use separate files. Open content online before going offline. Use the heart in the viewer to keep a file or a document with loaded dependencies. Unpinned media may be evicted. Cached paths can become stale. Reload to fetch changed bytes. Transfers are whole-file and require enough temporary space.
 

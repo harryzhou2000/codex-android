@@ -61,6 +61,62 @@ class ContractTest {
         assertTrue(runCatching { RemotePath.join("/root/report", "../outside.png") }.isFailure)
     }
 
+    @Test fun galleryKeepsEveryImageAndSeparatesNavigationFromResources() {
+        val body = (0 until 98).joinToString("") { i ->
+            val ref = "../../images/frame-${i % 91}.png"
+            """<a href="$ref"><img src="$ref"></a>"""
+        }
+        val page = Reader.page("""<title>Page title</title><nav><a href="#frames">Jump</a></nav>
+            <a href="../details.md">Notes</a><a href="https://example.org/x?q=y#part">Site</a>
+            <a href="http://localhost:2017/">Local</a><a href="clip.mp4">Movie</a>
+            <div id="frames">$body</div>""", false)
+        assertEquals(0, page.omitted)
+        assertEquals(91, page.resources.size)
+        assertEquals(95, page.refs.size)
+        val doc = org.jsoup.Jsoup.parse(page.html)
+        assertFalse(doc.body().text().contains("Page title"))
+        assertEquals(98, doc.select("img[src]").size)
+        assertEquals("#frames", doc.selectFirst("nav a")!!.attr("href"))
+        doc.select("img[src]").forEach {
+            assertEquals(it.attr("src"), it.parent()!!.attr("href"))
+            assertTrue(it.attr("src").removePrefix(Reader.ORIGIN) in page.resources)
+        }
+        assertTrue(page.refs.containsValue("https://example.org/x?q=y#part"))
+        assertFalse(page.html.contains("example.org"))
+        assertTrue(page.resources.all { page.refs.getValue(it).endsWith(".png") })
+    }
+
+    @Test fun documentMediaOpensWithoutAllowingNetworkResources() {
+        val media = Reader.page("""<img src="photo.png"><video><source src="clip.mp4"></video>
+            <audio src="recording.wav"></audio><img src="https://example.org/blocked.png">
+            <a href="image-ref:secrets">Private</a><a href="//example.org/">Host</a>
+            <a href="intent:app">Intent</a><a href="DATA:payload">Data</a>""", false)
+        assertEquals(listOf("photo.png", "clip.mp4", "recording.wav"), media.refs.values.toList())
+        val doc = org.jsoup.Jsoup.parse(media.html)
+        assertEquals(3, doc.select("a[href]").size)
+        assertEquals(1, doc.select("a img[src]").size)
+        assertEquals(3, media.resources.size)
+        val large = Reader.page((1..2050).joinToString("") { "<img src='$it.png'>" }, false)
+        assertEquals(2048, large.resources.size)
+        assertEquals(2, large.omitted)
+    }
+
+    @Test fun linkResolutionNormalizesBeforePermissionChecksAndPreservesDriveBoundaries() {
+        val base = "D:\\work\\site\\galleries\\review"
+        val image = RemotePath.resolveLink(base, "../../runs/./test/../frame.png")
+        assertEquals("/D:/work/site/runs/frame.png", image)
+        assertTrue(RemotePath.within("/D:/work/site", image))
+        assertFalse(RemotePath.within("/D:/work/site/galleries", image))
+        assertEquals(image, RemotePath.resolveLink(base, "..\\..\\runs\\frame.png"))
+        assertEquals("/site/a.png", RemotePath.resolveLink("/site/reports/", "../a.png"))
+        assertEquals("/D:/site/report.md", RemotePath.resolveLink("", "D:/site/inner/../report.md"))
+        assertFalse(RemotePath.within("/site", RemotePath.resolveLink("/site/docs", "../../secret.png")))
+        listOf("../../../secret", "//server/share", "\\\\server\\share", "*/../frame", "x:y", "./other:foo",
+            "x\u0000/../a", "D:/../secret", "/../secret", "../D:/data", "file://server/path").forEach { ref ->
+            assertTrue(ref, runCatching { RemotePath.resolveLink("D:/site/docs", ref) }.isFailure)
+        }
+    }
+
     @Test fun pinnedDocumentsKeepSharedResources() {
         val storage = Vault(temp.root, 14)
         val report = storage.document("source", "index.html")
@@ -165,7 +221,7 @@ class ContractTest {
         for (name in listOf("index.html", "../other", "con.txt", "x\\y"))
             assertTrue(runCatching { listOf(a, b.copy(name = name)).documentFolder() }.isFailure)
         val doc = Reader.page("""<img src="file:///D:/work/test.png"><img src="file://example.com/test.jpg">""", false)
-        assertEquals(listOf("/D:/work/test.png"),doc.refs.values.toList())
+        assertEquals(listOf("file:///D:/work/test.png"), doc.refs.values.toList())
         assertTrue(Reader.blocks("http://localhost:2017/").filterIsInstance<Block.Rich>().any {
             it.runs.any { run -> run.link == "http://localhost:2017/" }
         })

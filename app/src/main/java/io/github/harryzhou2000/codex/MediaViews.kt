@@ -34,8 +34,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.webkit.WebViewAssetLoader
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -140,7 +144,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     var play by remember(path, ref) { mutableStateOf(false) }
     val kind = asset?.mime?.substringBefore('/') ?: when (part.type) {
         "image", "audio", "video" -> part.type
-        else -> mediaType(path ?: ref).substringBefore('/')
+        else -> (path?.let { fileMediaType(it) } ?: mediaType(ref)).substringBefore('/')
     }
     var error by remember(ref) { mutableStateOf("") }
     val opened = state.app.viewer?.takeIf { it.origin.isNotBlank() && it.origin == path }?.asset
@@ -161,7 +165,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
             val cached = withContext(Dispatchers.IO) { state.vault.lookup(path) }
             if (cached != null) asset = cached
             else if (state.online && allowed && (path.startsWith("image-ref:") ||
-                    part.type == "image" || mediaType(path).startsWith("image/"))) {
+                    part.type == "image" || fileMediaType(path).startsWith("image/"))) {
                 asset = state.fetch(ref, base, chat.id)
             }
         } catch (e: Exception) { error = e.display() }
@@ -184,7 +188,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     }
     fun expand(autoPlay: Boolean = false) = load {
         activePlayback = null
-        state.show(it, path.orEmpty(), play = autoPlay)
+        state.show(it, path.orEmpty(), play = autoPlay, link = sourceLink(ref, path))
     }
     val label = caption.ifBlank { cached?.name ?: ref.cleanName() }
     when (kind) {
@@ -226,7 +230,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     var dependencies by remember(opened) { mutableStateOf<List<Asset>?>(null) }
     var source by remember(opened) { mutableStateOf(false) }
     val context = LocalContext.current
-    val close = { state.app.viewer = null; Unit }
+    val close = { state.app.viewer = opened.parent; Unit }
     DisposableEffect(asset) { state.vault.hold(asset); onDispose { state.vault.release(asset) } }
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize()) {
@@ -267,53 +271,73 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
                 Line(Modifier.padding(horizontal = 12.dp)) {
                     Sub("${asset.size.pretty()} · SHA-256 ${asset.digest.take(12)}…",
                         Modifier.weight(1f).clickable { context.copyValue(asset.digest) })
+                    opened.link?.let { link ->
+                        TextButton({ context.copyValue(link) }) { Text("Copy link") }
+                    }
                     TextButton({ state.download = asset }, enabled = file != null) { Text("Download") }
-                    if (state.online && opened.origin.isNotBlank() && !opened.origin.startsWith("image-ref:"))
-                        Glyph(IconSet.Refresh, "Reload file") { state.link(opened.origin, "", force = true) }
+                    if (state.online && opened.link != null)
+                        Glyph(IconSet.Refresh, "Reload file") { state.link(opened.link, "", force = true) }
                 }
             }
         }
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable private fun Document(state: SessionState, opened: Opened, text: String, readyAssets: (List<Asset>) -> Unit) {
     val page by produceState<Reader.Page?>(null, text) {
         value = withContext(Dispatchers.Default) { Reader.page(text, opened.asset.mime == "text/markdown") }
     }
     val document = page ?: return
     val dir = opened.origin.substringBeforeLast('/', "")
-    val objects = remember(document, dir) { ConcurrentHashMap<String, Asset>() }
-    var ready by remember(document, dir) { mutableStateOf(false) }
-    LaunchedEffect(document, dir) {
-        withContext(Dispatchers.IO) {
-            var remaining = 24L * 1024 * 1024
-            document.refs.forEach { (key, ref) ->
-                if (dir.isBlank()) return@forEach
-                val mime = mediaType(ref)
-                if (!mime.startsWith("image/") && !mime.startsWith("video/") && !mime.startsWith("audio/") && mime != "text/css") return@forEach
-                val asset = runCatching {
-                    val path = state.resolve(ref, dir)
-                    val baseKey = "manifest/${opened.asset.digest}/$dir/$path"
-                    val cached = state.vault.lookup(baseKey) ?: state.vault.lookup(path)
-                    val resolved = if ((cached == null || opened.revision != 0L) && state.online && remaining > 0) {
-                        runCatching { state.fetch(ref, dir, "", opened.revision != 0L, remaining) }.getOrNull() ?: cached
-                    } else cached
-                    resolved?.also { state.vault.bind(baseKey, it) }
-                }.getOrNull() ?: return@forEach
-                remaining -= asset.size
-                objects[key.removePrefix("/asset/")] = asset
+    val objects = remember(document) { document.resources.associateWith { CompletableDeferred<Asset?>() } }
+    var count by remember { mutableIntStateOf(0) }
+    var missing by remember { mutableIntStateOf(document.omitted) }
+    // Stream the page immediately. Only embedded assets enter the queue, in
+    // document order, and each WebView worker waits for just its own entry.
+    LaunchedEffect(objects) {
+        val held = mutableListOf<Asset>()
+        try {
+            withContext(Dispatchers.IO) {
+                val resources = ReportResources(state, opened)
+                for ((key, result) in objects) {
+                    ensureActive()
+                    val asset = try { resources.read(document.refs.getValue(key)) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    if (asset != null) {
+                        state.vault.hold(asset)
+                        held.add(asset)
+                    } else missing++
+                    result.complete(asset)
+                    count++
+                }
             }
+            readyAssets(held.toList())
+            awaitCancellation()
+        } finally {
+            objects.values.forEach { it.complete(null) }
+            held.forEach(state.vault::release)
         }
-        readyAssets(objects.values.toList())
-        ready = true
     }
-    if (!ready) { CircularProgressIndicator(); return }
+    Column(Modifier.fillMaxSize()) {
+        if (count < objects.size) LinearProgressIndicator(
+            progress = { count.toFloat() / objects.size }, modifier = Modifier.fillMaxWidth())
+        else if (missing > 0) Sub("$missing unavailable · Open a file to check access or retry",
+            Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+        ReportWebView(state, document, dir, objects)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable private fun ReportWebView(state: SessionState, document: Reader.Page, dir: String,
+                                      objects: Map<String, CompletableDeferred<Asset?>>) {
     AndroidView(factory = { context ->
         val loader = WebViewAssetLoader.Builder().addPathHandler("/report/") { path ->
             if (path == "index.html") WebResourceResponse("text/html", "utf-8", document.html.byteInputStream()) else null
         }.addPathHandler("/asset/") { path ->
-            val asset = objects[path] ?: return@addPathHandler null
+            val pending = objects["/asset/$path"] ?: return@addPathHandler null
+            // WebView calls shouldInterceptRequest on a worker thread.
+            val asset = runBlocking { pending.await() } ?: return@addPathHandler null
             val file = state.vault.resolve(asset) ?: return@addPathHandler null
             WebResourceResponse(asset.mime, if (asset.mime == "text/css") "UTF-8" else null, file.inputStream())
         }.build()
@@ -333,13 +357,19 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
                     runCatching { loader.shouldInterceptRequest(request.url) }.getOrNull()
                         ?: WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.url.toString().startsWith(Reader.ORIGIN + "/report/index.html#")) return false
                     val path = request.url.path ?: return true
-                    if (request.hasGesture() && request.url.host == "appassets.androidplatform.net")
-                        document.refs[path]?.let { state.link(it, dir) }
+                    if (request.isForMainFrame && request.hasGesture() &&
+                        request.url.toString() == Reader.ORIGIN + path)
+                        document.refs[path]?.let { state.link(it, dir, fromReport = true) }
                     return true
                 }
             }
             loadUrl(Reader.ORIGIN + "/report/index.html")
         }
-    }, modifier = Modifier.fillMaxSize(), onRelease = { it.stopLoading(); it.destroy() })
+    }, modifier = Modifier.fillMaxSize(), onRelease = {
+        objects.values.forEach { pending -> pending.complete(null) }
+        it.stopLoading()
+        it.destroy()
+    })
 }

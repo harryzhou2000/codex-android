@@ -10,10 +10,14 @@ import java.security.MessageDigest
 
 const val DEFAULT_CACHE_BYTES = 4L shl 30
 private val hashRegex = Regex("[0-9a-f]{64}")
-fun String.cleanName(): String = substringBefore('?').substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
+fun String.cleanName(): String = substringAfterLast('/').substringAfterLast('\\')
     .replace(Regex("[\\u0000-\\u001F<>:\"|?*]"), "_").takeLast(128).ifBlank { "attachment" }
 
 fun mediaType(name: String, hint: String = ""): String =
+    fileMediaType(name.substringBefore('?').substringBefore('#'), hint)
+
+// After URL decoding, '#' can be part of an actual host filename.
+fun fileMediaType(name: String, hint: String = ""): String =
     when (name.cleanName().substringAfterLast('.').lowercase()) {
         "png" -> "image/png"
         "bmp" -> "image/bmp"
@@ -176,7 +180,7 @@ class Vault(private val root: File, initialBudget: Long = DEFAULT_CACHE_BYTES) {
                 }
                 target.setLastModified(System.currentTimeMillis())
             }
-            return Asset(digest, name.cleanName(), mediaType(name, hint), size)
+            return Asset(digest, name.cleanName(), fileMediaType(name, hint), size)
         } finally { tmp.delete() }
     }
 

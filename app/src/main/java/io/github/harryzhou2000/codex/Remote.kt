@@ -59,6 +59,32 @@ object RemotePath {
         val name = relative.replace('\\', '/').removePrefix("./")
         return absolute(if (name.startsWith('/') || drive.containsMatchIn(name)) name else "$base/$name")
     }
+    // Only links have URL-style dot segments. Roots and SFTP operations still
+    // require strict absolute paths, and access is checked on the final target.
+    fun resolveLink(base: String, decoded: String): String {
+        val name = decoded.replace('\\', '/')
+        require(name.isNotBlank() && !name.startsWith("//")) { "Invalid host link" }
+        val target = when {
+            name.startsWith('/') -> name
+            drive.containsMatchIn(name) -> "/$name"
+            else -> absolute(base).trimEnd('/') + "/" + name
+        }
+        val floor = if (drive.containsMatchIn(target)) 1 else 0
+        val parts = mutableListOf<String>()
+        for (segment in target.drop(1).split('/')) when (segment) {
+            "", "." -> Unit
+            ".." -> {
+                require(parts.size > floor) { "Link goes above the host filesystem root" }
+                parts.removeAt(parts.lastIndex)
+            }
+            else -> {
+                require(segment.none { it in "*?[]" || it.code < 32 } &&
+                    (':' !in segment || floor == 1 && parts.isEmpty())) { "Unsafe host path" }
+                parts.add(segment)
+            }
+        }
+        return if (parts.isEmpty()) "/" else absolute(parts.joinToString("/", prefix = "/", postfix = "/"))
+    }
     fun native(path: String) = if (drive.containsMatchIn(path)) path.removePrefix("/").replace('/', '\\') else path
 }
 

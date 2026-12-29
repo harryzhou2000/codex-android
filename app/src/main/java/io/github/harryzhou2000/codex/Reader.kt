@@ -39,7 +39,10 @@ object Reader {
     """.trimIndent()
 
     const val ORIGIN = "https://appassets.androidplatform.net"
-    data class Page(val html: String, val refs: Map<String, String>)
+    private const val MAX_REFS = 2048
+    private val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+    private val drive = Regex("""^[A-Za-z]:[/\\]""")
+    data class Page(val html: String, val refs: Map<String, String>, val resources: Set<String>, val omitted: Int)
     fun page(source: String, markdown: Boolean): Page {
         require(source.length <= 4_194_304) { "Document is too large for preview" }
         val raw = if (markdown) {
@@ -55,51 +58,70 @@ object Reader {
             rendered.body().html()
         } else source
         val allow = Safelist.relaxed().addTags("del", "hr", "section", "article", "main", "details", "summary",
-            "figure", "figcaption", "header", "footer", "video", "audio", "source")
+            "figure", "figcaption", "header", "footer", "nav", "video", "audio", "source")
             .addAttributes(":all", "id", "class", "style")
             .addAttributes("video", "src", "controls", "poster")
             .addAttributes("audio", "src", "controls").addAttributes("source", "src", "type")
             .removeProtocols("img", "src", "http", "https")
             .removeProtocols("a", "href", "http", "https", "ftp", "mailto")
-        val doc = Jsoup.parse(Jsoup.clean(raw, allow))
         val original = Jsoup.parse(raw)
+        val doc = Jsoup.parseBodyFragment(Jsoup.clean(original.body().html(), allow))
         val refs = linkedMapOf<String, String>()
+        val keys = mutableMapOf<String, String>()
+        val resources = linkedSetOf<String>()
+        var omitted = 0
+        fun register(ref: String, resource: Boolean): String? {
+            if (ref.isBlank() || ref.length > 4096 || ref.any { it.code < 32 } ||
+                ref.replace('\\', '/').startsWith("//")) return null
+            // Web links may be opened explicitly through the app's confirmation
+            // dialog. They are never eligible for an automatic resource read.
+            if (scheme.containsMatchIn(ref) && !drive.containsMatchIn(ref) &&
+                !ref.startsWith("file:///", true) && (resource ||
+                    !(ref.startsWith("https://", true) || ref.startsWith("http://", true)))) return null
+            val key = keys.getOrPut(ref) {
+                if (refs.size >= MAX_REFS) { omitted++; return null }
+                "/asset/${refs.size}".also { refs[it] = ref }
+            }
+            if (resource) resources.add(key)
+            return ORIGIN + key
+        }
         // Keep local report typography and layout. External URLs, forms, scripts
         // and remote imports never reach the WebView network stack.
         val styles = original.select("style").joinToString("\n") { it.data() }
             .takeIf { it.length <= 262144 && '<' !in it && !it.contains("@import", true) }.orEmpty()
         val sheets = StringBuilder()
         original.select("link[rel=stylesheet]").take(8).forEach { el ->
-            val ref = el.attr("href")
-            if (ref.isNotBlank() && !ref.contains(':') && !ref.startsWith('/') && mediaType(ref) == "text/css") {
-                val key = "/asset/${refs.size}"
-                refs[key] = ref
-                sheets.append("""<link rel="stylesheet" href="$ORIGIN$key">""")
+            val ref = el.attr("href").trim()
+            if (mediaType(ref) == "text/css") {
+                register(ref, true)?.let { sheets.append("""<link rel="stylesheet" href="$it">""") }
             }
         }
         doc.select("[src], [poster], a[href]").forEach { el ->
             for (attr in listOf("src", "poster", "href")) {
                 if (!el.hasAttr(attr)) continue
-                val rawRef = el.attr(attr)
-                // A file URL is interpreted only as a host path, never as Android file access.
-                val ref = if (rawRef.startsWith("file:///", true)) rawRef.drop(7) else rawRef
+                val ref = el.attr(attr).trim()
                 if (attr == "href" && ref.startsWith("#")) continue
-                if (ref.isBlank() || refs.size >= 80 || ref.length > 4096 || ref.contains("://") ||
-                    ref.startsWith("//") || ref.startsWith("data:") || ref.startsWith("javascript:", true)) {
-                    el.removeAttr(attr)
-                } else {
-                    val key = "/asset/${refs.size}"
-                    refs[key] = ref
-                    el.attr(attr, ORIGIN + key)
-                }
+                val url = register(ref, attr != "href")
+                if (url == null) el.removeAttr(attr) else el.attr(attr, url)
             }
+        }
+        // Unlinked media also needs a way into the native viewer. Preserve
+        // existing anchors, including gallery thumbnails linking to originals.
+        doc.select("img[src]:not(a img)").forEach { image ->
+            image.wrap("""<a href="${image.attr("src")}"></a>""")
+        }
+        doc.select("audio,video").forEach { media ->
+            val src = media.attr("src").ifBlank { media.selectFirst("source[src]")?.attr("src").orEmpty() }
+            if (src.isNotEmpty() && media.closest("a") == null)
+                media.after("""<a href="$src">Open ${media.tagName()}</a>""")
         }
         doc.select("audio,video").attr("controls", "controls").attr("preload", "metadata")
         val policy = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"
         val css = if (markdown) markdownCss else "body{font:16px/1.6 sans-serif;margin:18px;overflow-wrap:anywhere}img,video,audio{max-width:100%}" +
             "pre,table{display:block;overflow:auto}pre,code{background:#8882;border-radius:6px;padding:3px}td,th{padding:5px;border:1px solid #8886}"
         val head = """<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="$policy"><meta name="color-scheme" content="light dark"><style>$css</style>"""
-        return Page("<!DOCTYPE html><html><head>$head$sheets<style>$styles</style></head>${doc.body().outerHtml()}</html>", refs)
+        return Page("<!DOCTYPE html><html><head>$head$sheets<style>$styles</style></head>${doc.body().outerHtml()}</html>",
+            refs, resources, omitted)
     }
 }
 
