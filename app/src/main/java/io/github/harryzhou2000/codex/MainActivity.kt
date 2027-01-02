@@ -202,9 +202,17 @@ fun Context.openUrl(link: String) {
                 if (session != null) key(session) {
                     session.download?.let { DownloadFile(session, it) }
                     app.viewer?.let { opened ->
-                        val primary = opened.parent ?: opened
+                        // Keep only the immediate report mounted behind a media
+                        // viewer. Older documents retain their file and offset.
+                        val primary = if (opened.report) opened else opened.parent ?: opened
+                        generateSequence(primary.parent) { it.parent }.forEach { ancestor ->
+                            DisposableEffect(ancestor) {
+                                session.vault.hold(ancestor.asset)
+                                onDispose { session.vault.release(ancestor.asset) }
+                            }
+                        }
                         key(primary) { Viewer(session, primary) }
-                        if (opened.parent != null) key(opened) { Viewer(session, opened) }
+                        if (primary !== opened) key(opened) { Viewer(session, opened) }
                     }
                     session.folderRequest?.let { request ->
                         Confirm("Read host folder?",

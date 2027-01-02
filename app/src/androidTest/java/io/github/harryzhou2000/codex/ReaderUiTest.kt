@@ -1,6 +1,11 @@
 package io.github.harryzhou2000.codex
 
 import android.graphics.Bitmap
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.graphics.pdf.PdfDocument
+import android.provider.MediaStore
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -21,6 +26,27 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+
+internal fun samplePdf(): ByteArray {
+    val output = ByteArrayOutputStream()
+    val doc = PdfDocument()
+    try {
+        for (i in 1..2) {
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(612, 792, i).create())
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.color = Color.rgb(29, 63, 128)
+            page.canvas.drawRect(42f, 44f, 570f, 50f, paint)
+            paint.textSize = 30f
+            page.canvas.drawText("Field notes  /  0$i", 42f, 105f, paint)
+            paint.textSize = 16f
+            paint.color = Color.DKGRAY
+            page.canvas.drawText("Site observations and survey measurements", 42f, 139f, paint)
+            doc.finishPage(page)
+        }
+        doc.writeTo(output)
+    } finally { doc.close() }
+    return output.toByteArray()
+}
 
 class ReaderUiTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
@@ -675,6 +701,85 @@ class ReaderUiTest {
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("plot.png").fetchSemanticsNodes().isEmpty() }
     }
 
+    @Test fun pdfPagesAndDamagedFileStayInTheViewer() {
+        val state = start().state
+        val asset = state.vault.ingest(samplePdf().inputStream(), "survey.pdf")
+        ui.runOnIdle { state.show(asset.copy(mime = "application/octet-stream"), "/example/survey.pdf") }
+        waitFor(hasContentDescription("PDF page 1"))
+        ui.onNodeWithText("Previous").assertIsNotEnabled()
+        ui.onNodeWithText("Next").performClick()
+        waitFor(hasContentDescription("PDF page 2"))
+        ui.onNodeWithText("Next").assertIsNotEnabled()
+        snapshot("pdf")
+        ui.onNodeWithText("Previous").performClick()
+        waitFor(hasContentDescription("PDF page 1"))
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+        // Generic downloads with no file extension must use the PDF header.
+        val unknown = asset.copy(name = "download", mime = "application/octet-stream")
+        ui.runOnIdle { state.show(unknown, "/example/download") }
+        waitFor(hasContentDescription("PDF page 1"))
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+        val broken = state.vault.document("%PDF-1.7\u0000broken", "bad.pdf")
+        ui.runOnIdle { state.show(broken, "/example/bad.pdf") }
+        waitFor(hasText("Can’t preview this PDF", substring = true))
+        ui.onNodeWithText("Download").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+        ui.onNodeWithContentDescription("Add files and options").assertIsDisplayed()
+    }
+
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun pasteSeveralImagesAndPlainText() {
+        val chat = start()
+        val resolver = ui.activity.contentResolver
+        val clipboard = ui.activity.getSystemService(ClipboardManager::class.java)
+        val photos = mutableListOf<android.net.Uri>()
+        try {
+            for ((i, color) in listOf(Color.RED, Color.BLUE).withIndex()) {
+                val uri = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, "paste-$i.png")
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }))
+                photos += uri
+                checkNotNull(resolver.openOutputStream(uri)).use {
+                    val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(color)
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            }
+            val clip = ClipData.newUri(resolver, "Photos", photos.first()).apply {
+                addItem(resolver, ClipData.Item(photos.last()))
+            }
+            val field = ui.onNode(hasSetTextAction())
+            ui.runOnIdle { chat.draft = "Compare "; clipboard.setPrimaryClip(clip) }
+            field.performClick()
+            field.performSemanticsAction(SemanticsActions.PasteText)
+            ui.waitUntil(15000) { chat.files.size == 2 }
+            assertEquals("Compare ", chat.draft)
+            assertEquals(2, chat.files.map { it.digest }.distinct().size)
+            chat.files.forEach { waitFor(hasContentDescription("Preview ${it.name}")) }
+            ui.runOnIdle { clipboard.setPrimaryClip(ClipData.newPlainText("Example", "test")) }
+            field.performSemanticsAction(SemanticsActions.PasteText)
+            ui.waitUntil(5000) { "test" in chat.draft }
+            ui.runOnIdle { clipboard.setPrimaryClip(clip) }
+            ui.onNodeWithContentDescription("Add files and options").performClick()
+            ui.onNodeWithText("Paste images").performClick()
+            ui.waitUntil(15000) { chat.files.size == 4 }
+            assertEquals(4, chat.files.map { it.name }.distinct().size)
+            assertEquals(chat.files.take(2).map { it.digest }, chat.files.drop(2).map { it.digest })
+            assertEquals(4, chat.state.vault.draft(chat.id).files.size)
+        } finally {
+            ui.runOnIdle {
+                clipboard.clearPrimaryClip()
+                while (chat.files.isNotEmpty()) chat.removeFile(0)
+                chat.draft = ""
+            }
+            photos.forEach { resolver.delete(it, null, null) }
+        }
+    }
+
     @Test fun compactComposerPreviewsBeforeSending() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("fixtures") == "1")
         val chat = start()
@@ -864,6 +969,34 @@ class ReaderUiTest {
         ui.onAllNodesWithContentDescription("Close viewer").onLast().performClick()
         ui.waitUntil(5000) { state.app.viewer == opened }
         ui.runOnIdle { assertSame(original, view()) }
+        ui.onNodeWithContentDescription("Close viewer").performClick()
+    }
+
+    @Test fun nestedSvgPaintsInFullViewer() {
+        val state = start().state
+        val svg = state.vault.document("""<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <rect width="8" height="8" fill="blue"/></svg>""", "blue #1.svg")
+        state.vault.bind("/example/blue #1.svg", svg)
+        val ref = "blue%20%231.svg"
+        val page = Opened(state.vault.document("![Sample]($ref)", "intro.md"), "/example/intro.md")
+        ui.runOnIdle { state.app.viewer = page }
+        ui.waitUntil(15000) { ui.runOnUiThread { page.resourcesLoaded } }
+        ui.runOnIdle { state.link(ref, page.directory, fromReport = true) }
+        waitFor(hasText("blue #1.svg"))
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        // A successful link lookup alone does not establish that WebView painted
+        // the image in the second dialog. Check the actual composited pixels.
+        ui.waitUntil(20000) {
+            android.os.SystemClock.sleep(250)
+            val screen = automation.takeScreenshot()
+            try {
+                val pixel = screen.getPixel(screen.width / 2, screen.height / 2)
+                Color.blue(pixel) > 200 && Color.red(pixel) < 50 && Color.green(pixel) < 50
+            } finally { screen.recycle() }
+        }
+        snapshot("expanded-svg")
+        ui.onAllNodesWithContentDescription("Close viewer").onLast().performClick()
+        ui.runOnIdle { assertSame(page, state.app.viewer) }
         ui.onNodeWithContentDescription("Close viewer").performClick()
     }
 

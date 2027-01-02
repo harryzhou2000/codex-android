@@ -6,11 +6,14 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -399,6 +402,9 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
 @OptIn(ExperimentalFoundationApi::class)
 @Composable fun Composer(chat: Chat, browse: () -> Unit, options: () -> Unit, sheet: (String) -> Unit) {
     val state = chat.state
+    val context = LocalContext.current
+    LaunchedEffect(chat) { snapshotFlow { chat.editor.text }.collect { chat.syncDraft() } }
+    DisposableEffect(chat) { onDispose { chat.syncDraft() } }
     var choosing by remember(chat.active, chat.row.active, chat.joined, chat.canSteerWithoutJoin) { mutableStateOf(false) }
     fun send(mode: String) {
         choosing = false
@@ -419,7 +425,7 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
         else -> "Send"
     }
     var add by remember { mutableStateOf(false) }
-    val ready = (chat.draft.isNotBlank() || chat.files.isNotEmpty()) && !chat.sending
+    val ready = (chat.draft.isNotBlank() || chat.files.isNotEmpty()) && !chat.sending && chat.preparingImages == 0
     val canQueue = chat.canQueue
     val canSteer = chat.canSteer
     val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
@@ -457,11 +463,22 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                     }
                 }
             }
-            BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            if (chat.preparingImages > 0) Sub("Preparing images…", Modifier.padding(horizontal = 10.dp))
+            BasicTextField(chat.editor, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+                .contentReceiver { content ->
+                    val images = mutableListOf<android.net.Uri>()
+                    val remaining = content.consume { item ->
+                        val uri = item.uri
+                        if (uri?.scheme == "content" && !chat.sending) images.add(uri) else false
+                    }
+                    if (images.isNotEmpty()) state.app.pasteImages(chat, images, content)
+                    remaining // Let the text field insert any plain-text items normally.
+                }
                 .padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = 7.dp),
                 textStyle = LocalTextStyle.current.copy(color = colors.onSurface, fontSize = 16.sp,
-                    lineHeight = 23.sp, letterSpacing = 0.sp), enabled = !chat.sending, maxLines = 3,
-                cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
+                    lineHeight = 23.sp, letterSpacing = 0.sp), enabled = !chat.sending,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 3),
+                cursorBrush = SolidColor(colors.primary), decorator = { inner ->
                     if (chat.draft.isEmpty()) Text(when {
                         state.demo -> "Write Markdown or add media…"
                         chat.canSteerWithoutJoin -> "Send without joining…"
@@ -478,6 +495,16 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                     PopupMenu(add, { add = false }) {
                         MenuEntry("Photos and videos", photoIcon) {
                             add = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest())
+                        }
+                        MenuEntry("Paste images", copyIcon) {
+                            add = false
+                            val clip = try {
+                                context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
+                            } catch (_: SecurityException) { null }
+                            val uris = clip?.let { data ->
+                                (0 until data.itemCount).mapNotNull { data.getItemAt(it).uri?.takeIf { u -> u.scheme == "content" } }
+                            }.orEmpty()
+                            state.app.pasteImages(chat, uris)
                         }
                         MenuEntry("Audio and files", fileIcon) { add = false; picker.launch(arrayOf("*/*")) }
                         MenuRule()

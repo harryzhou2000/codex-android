@@ -39,7 +39,32 @@ internal class ProxyDiagnostics : OutputStream() {
 }
 
 class HostCheck(val actual: String, val changed: Boolean) : Exception("Verify SSH server fingerprint")
-data class Entry(val path: String, val folder: Boolean, val size: Long = 0)
+data class Entry(val path: String, val folder: Boolean, val size: Long = 0, val modified: Long = 0) {
+    val name = path.substringAfterLast('/')
+}
+
+enum class FileOrder(val label: String, val description: String) {
+    Name("Name ↑", "Name · A to Z"), Reverse("Name ↓", "Name · Z to A"),
+    Recent("Modified ↓", "Newest first"), Oldest("Modified ↑", "Oldest first"),
+    Largest("Size ↓", "Largest first"), Smallest("Size ↑", "Smallest first"),
+    Type("Type ↑", "File type · A to Z");
+
+    fun sorted(files: List<Entry>): List<Entry> {
+        val names = compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) { it.name }.thenBy { it.name }
+        val order = when (this) {
+            Name -> names
+            Reverse -> names.reversed()
+            Recent -> compareByDescending<Entry> { it.modified }
+            Oldest -> compareBy<Entry> { it.modified }
+            Largest -> compareByDescending<Entry> { if (it.folder) 0L else it.size }
+            Smallest -> compareBy<Entry> { if (it.folder) 0L else it.size }
+            Type -> compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) {
+                if (it.folder) "" else it.name.substringAfterLast('.', "")
+            }
+        }
+        return files.sortedWith(compareByDescending<Entry> { it.folder }.then(order).then(names))
+    }
+}
 
 private class Pin(private val expected: String) : HostKeyRepository {
     var mismatch: HostCheck? = null
@@ -238,11 +263,12 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         ls(actual) { e ->
             if (e.filename !in setOf(".", "..") && e.filename.none { it == '/' || it == '\\' } &&
                 !e.attrs.isLink && (e.attrs.isDir || e.attrs.isReg)) {
-                files += Entry("${folder.trimEnd('/')}/${e.filename}", e.attrs.isDir, e.attrs.size)
+                files += Entry("${folder.trimEnd('/')}/${e.filename}", e.attrs.isDir, e.attrs.size,
+                    e.attrs.mTime.toLong() and 0xffffffffL)
             }
             if (files.size < 5000) ChannelSftp.LsEntrySelector.CONTINUE else ChannelSftp.LsEntrySelector.BREAK
         }
-        files.sortedWith(compareByDescending<Entry> { it.folder }.thenBy { it.path.lowercase() })
+        files
     }
 
     fun preview(path: String, video: Boolean, folders: Collection<String>, checkActive: () -> Unit): MediaPreview = sftp {

@@ -155,6 +155,37 @@ class ContractTest {
         assertEquals(2, large.omitted)
     }
 
+    @Test fun nestedReportsExposeLocalTargetsAndRewriteOnlySafeResources() {
+        val page = Reader.page("""<style>main{background:url('../art/cover.png')}</style>
+            <img srcset="tiny.jpg 1x, large.jpg 2x">
+            <div style="background-image:url(icons/a.svg)"></div>
+            <object data="./manual.pdf"></object><iframe src="sub/details.md"></iframe>
+            <embed src="javascript:alert(1)"><a href="../notes.txt">Read</a>""", false)
+        val dom = org.jsoup.Jsoup.parse(page.html)
+        assertTrue(dom.select("iframe,embed,object,script").isEmpty())
+        assertEquals(setOf("../art/cover.png", "icons/a.svg", "tiny.jpg"), page.resources.map { page.refs[it] }.toSet())
+        assertTrue(page.refs.values.containsAll(listOf("./manual.pdf", "sub/details.md", "../notes.txt")))
+        assertEquals(4, dom.select("a[href]").size)
+        val md = Reader.page("""<img src="../image.png" onerror="danger()">
+
+            ![Manual](docs/book.pdf)
+
+            <video src="media/clip.mp4"></video><script>alert(1)</script>""".trimIndent().replace("\n            ", "\n"), true)
+        assertFalse(md.html.contains("danger()") || md.html.contains("alert(1)"))
+        assertEquals(listOf("../image.png", "media/clip.mp4"), md.resources.map(md.refs::get))
+        assertTrue("docs/book.pdf" in md.refs.values)
+        val refs = mutableListOf<String>()
+        val css = Reader.rewriteCss("""@import "../base.css"; @import url('fonts/extra.css');
+            .a{background:url("../img/north #1.png")} .b{background:url(https://invalid.invalid/external)}
+            .c{background:url(//host/private)} .d{filter:url(#local)}""") {
+            refs += it
+            "${Reader.ORIGIN}/asset/${refs.size}"
+        }
+        assertEquals(listOf("../base.css", "fonts/extra.css", "../img/north #1.png"), refs)
+        assertFalse(css.contains("invalid.invalid") || css.contains("//host"))
+        assertTrue(css.contains("url(#local)"))
+    }
+
     @Test fun linkResolutionNormalizesBeforePermissionChecksAndPreservesDriveBoundaries() {
         val base = "D:\\work\\site\\galleries\\review"
         val image = RemotePath.resolveLink(base, "../../runs/./test/../frame.png")
@@ -219,6 +250,21 @@ class ContractTest {
         for (input in listOf("D:relative", "D:/../bad", """\\server\share""", "\\\\?\\UNC\\host\\file",
             "C:/folder/.. /outside", "C:/folder/file:stream", "C:/a/*", "D:/a/?", "C:/a\nb"))
             assertNull(input, RemotePath.location(input))
+    }
+
+    @Test fun sortFilesWithinFoldersWithStableTies() {
+        val data = listOf(Entry("/q/z.pdf", false, 11, 100), Entry("/q/b.png", false, 2, 200),
+            Entry("/q/Folder", true, 400, 50), Entry("/q/A.pdf", false, 2, 190))
+        fun order(order: FileOrder) = order.sorted(data).map { it.name }
+        assertEquals(listOf("Folder", "A.pdf", "b.png", "z.pdf"), order(FileOrder.Name))
+        assertEquals(listOf("Folder", "z.pdf", "b.png", "A.pdf"), order(FileOrder.Reverse))
+        assertEquals(listOf("Folder", "b.png", "A.pdf", "z.pdf"), order(FileOrder.Recent))
+        assertEquals(listOf("Folder", "z.pdf", "A.pdf", "b.png"), order(FileOrder.Oldest))
+        assertEquals(listOf("Folder", "z.pdf", "A.pdf", "b.png"), order(FileOrder.Largest))
+        assertEquals(listOf("Folder", "A.pdf", "b.png", "z.pdf"), order(FileOrder.Smallest))
+        assertEquals(listOf("Folder", "A.pdf", "z.pdf", "b.png"), order(FileOrder.Type))
+        assertEquals("application/pdf", mediaType("docs/REPORT.PDF#page=3"))
+        assertEquals("application/pdf", Asset.from(Asset("d", "old.pdf", "application/octet-stream", 100).json()).mime)
     }
 
     @Test fun standardLocationsUseSftpHomeAndEveryAdvertisedDrive() {

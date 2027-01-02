@@ -14,7 +14,8 @@ object Reader {
     private val extensions = listOf(TablesExtension.create(), AutolinkExtension.create(),
         StrikethroughExtension.create(), TaskListItemsExtension.create())
     private val parser = Parser.builder().extensions(extensions).build()
-    private val renderer = HtmlRenderer.builder().extensions(extensions).escapeHtml(true).build()
+    // File previews pass the rendered HTML through the same sanitizer as HTML reports.
+    private val renderer = HtmlRenderer.builder().extensions(extensions).build()
 
     fun blocks(text: String): List<Block> = displayBlocks(parser.parse(text))
 
@@ -39,9 +40,23 @@ object Reader {
     """.trimIndent()
 
     const val ORIGIN = "https://appassets.androidplatform.net"
-    private const val MAX_REFS = 2048
+    internal const val MAX_REFS = 2048
     private val scheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
     private val drive = Regex("""^[A-Za-z]:[/\\]""")
+    internal fun localRef(ref: String): Boolean = ref.isNotBlank() && ref.length <= 4096 &&
+        ref.none { it.code < 32 } && !ref.replace('\\', '/').startsWith("//") &&
+        (!scheme.containsMatchIn(ref) || drive.containsMatchIn(ref) || ref.startsWith("file:///", true))
+
+    // Rewrite local stylesheet dependencies to opaque asset URLs before a
+    // stylesheet reaches the WebView. Never grant network or file access.
+    private val cssUrl = Regex("""(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s'")]+))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')""")
+    internal fun rewriteCss(css: String, register: (String) -> String?): String = cssUrl.replace(css) { match ->
+        val ref = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (ref.startsWith('#')) return@replace match.value
+        val url = if (localRef(ref)) register(ref) else null
+        val prefix = if (match.value.startsWith('@')) "@import " else ""
+        """${prefix}url("${url.orEmpty()}")"""
+    }
     data class Page(val html: String, val refs: Map<String, String>, val resources: Set<String>, val omitted: Int)
     fun page(source: String, markdown: Boolean): Page {
         require(source.length <= 4_194_304) { "Document is too large for preview" }
@@ -65,6 +80,31 @@ object Reader {
             .removeProtocols("img", "src", "http", "https")
             .removeProtocols("a", "href", "http", "https", "ftp", "mailto")
         val original = Jsoup.parse(raw)
+        // Frames and plugins must never run. Keep their local targets available
+        // as explicit file links, including reports with embedded PDF viewers.
+        original.select("iframe[src], embed[src], object[data]").forEach { el ->
+            val ref = el.attr(if (el.tagName() == "object") "data" else "src").trim()
+            if (localRef(ref)) {
+                el.replaceWith(org.jsoup.nodes.Element("a").attr("href", ref)
+                    .text(el.attr("title").ifBlank { "Open ${ref.cleanName()}" }))
+            } else el.remove()
+        }
+        original.select("img").forEach { image ->
+            if (image.attr("src").isBlank()) {
+                val candidates = image.attr("srcset").ifBlank {
+                    image.closest("picture")?.selectFirst("source[srcset]")?.attr("srcset").orEmpty()
+                }
+                val source = image.attr("data-src").ifBlank { candidates.substringBefore(',').trim().substringBefore(' ') }
+                if (source.isNotBlank()) image.attr("src", source)
+            }
+            val ref = image.attr("src")
+            when (mediaType(ref)) {
+                "application/pdf", "text/html", "text/markdown" -> if (image.closest("a") == null) {
+                    image.replaceWith(org.jsoup.nodes.Element("a").attr("href", ref)
+                        .text(image.attr("alt").ifBlank { "Open ${ref.cleanName()}" }))
+                }
+            }
+        }
         val doc = Jsoup.parseBodyFragment(Jsoup.clean(original.body().html(), allow))
         val refs = linkedMapOf<String, String>()
         val keys = mutableMapOf<String, String>()
@@ -75,8 +115,7 @@ object Reader {
                 ref.replace('\\', '/').startsWith("//")) return null
             // Web links may be opened explicitly through the app's confirmation
             // dialog. They are never eligible for an automatic resource read.
-            if (scheme.containsMatchIn(ref) && !drive.containsMatchIn(ref) &&
-                !ref.startsWith("file:///", true) && (resource ||
+            if (!localRef(ref) && (resource ||
                     !(ref.startsWith("https://", true) || ref.startsWith("http://", true)))) return null
             val key = keys.getOrPut(ref) {
                 if (refs.size >= MAX_REFS) { omitted++; return null }
@@ -87,8 +126,11 @@ object Reader {
         }
         // Keep local report typography and layout. External URLs, forms, scripts
         // and remote imports never reach the WebView network stack.
-        val styles = original.select("style").joinToString("\n") { it.data() }
-            .takeIf { it.length <= 262144 && '<' !in it && !it.contains("@import", true) }.orEmpty()
+        fun style(value: String) = rewriteCss(value.takeIf { it.length <= 262144 && '<' !in it }.orEmpty()) {
+            register(it, true)
+        }
+        val styles = style(original.select("style").joinToString("\n") { it.data() })
+        doc.select("[style]").forEach { el -> el.attr("style", style(el.attr("style"))) }
         val sheets = StringBuilder()
         original.select("link[rel=stylesheet]").take(8).forEach { el ->
             val ref = el.attr("href").trim()
@@ -116,7 +158,7 @@ object Reader {
                 media.after("""<a href="$src">Open ${media.tagName()}</a>""")
         }
         doc.select("audio,video").attr("controls", "controls").attr("preload", "metadata")
-        val policy = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        val policy = "default-src 'none'; img-src 'self'; media-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"
         val css = if (markdown) markdownCss else "body{font:16px/1.6 sans-serif;margin:18px;overflow-wrap:anywhere}img,video,audio{max-width:100%}" +
             "pre,table{display:block;overflow:auto}pre,code{background:#8882;border-radius:6px;padding:3px}td,th{padding:5px;border:1px solid #8886}"
         val head = """<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="$policy"><meta name="color-scheme" content="light dark"><style>$css</style>"""

@@ -91,6 +91,7 @@ fun Long.pretty() = when {
 }
 
 @Composable fun Explorer(state: SessionState, project: ThreadRow?, close: () -> Unit) {
+    val context = LocalContext.current
     var selected by rememberSaveable(state.host.id) { mutableStateOf<String?>(null) }
     val candidate = project?.let { state.projects.fileRoot(it) }
     val root = if (project == null) selected?.takeIf { it in state.locations } else
@@ -178,20 +179,35 @@ fun Long.pretty() = when {
             return
         }
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            val context = LocalContext.current
-            Line(Modifier.clickable(onClickLabel = "Copy folder path") { context.copyValue(RemotePath.native(current)) }
-                .heightIn(min = 48.dp)) {
-                Sub(RemotePath.native(current), Modifier.weight(1f))
-                Icon(copyIcon, null, Modifier.padding(start = 8.dp).size(16.dp), colors.onSurfaceVariant)
+            Line {
+                Line(Modifier.weight(1f).clickable(onClickLabel = "Copy folder path") { context.copyValue(RemotePath.native(current)) }
+                    .heightIn(min = 48.dp)) {
+                    Sub(RemotePath.native(current), Modifier.weight(1f))
+                    Icon(copyIcon, null, Modifier.padding(start = 8.dp).size(16.dp), colors.onSurfaceVariant)
+                }
+                Box {
+                    var sorting by remember { mutableStateOf(false) }
+                    TextButton({ sorting = true }) {
+                        Text(state.fileOrder.label, fontSize = 13.sp)
+                        Icon(IconSet.ArrowDropDown, "Sort files", Modifier.size(18.dp))
+                    }
+                    PopupMenu(sorting, { sorting = false }) {
+                        FileOrder.entries.forEach { order ->
+                            DropdownMenuItem({ Text(order.description) }, { state.sortFiles(order); sorting = false },
+                                trailingIcon = { if (state.fileOrder == order) Icon(IconSet.Check, "Selected", tint = colors.primary) })
+                        }
+                    }
+                }
             }
             Search(query, "Filter this folder") { query = it }
         }
         if (!state.online) Sub("Reconnect to browse folders. Cached files can still open.", Modifier.padding(horizontal = 20.dp))
         if (state.folder != current) return
         if (state.directoryBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        val entries = remember(state.entries, query) { state.entries.filter { it.path.cleanName().contains(query, true) } }
+        val sorted = remember(state.entries, state.fileOrder) { state.fileOrder.sorted(state.entries) }
+        val entries = remember(sorted, query) { sorted.filter { it.name.contains(query, true) } }
         val scroll = rememberLazyListState()
-        LaunchedEffect(current, query) { scroll.scrollToItem(0) }
+        LaunchedEffect(current, query, state.fileOrder) { scroll.scrollToItem(0) }
         LazyColumn(Modifier.fillMaxSize(), state = scroll, overscrollEffect = rememberEdge(),
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
             if (entries.isEmpty() && !state.directoryBusy) item {
@@ -204,8 +220,14 @@ fun Long.pretty() = when {
                 }.heightIn(min = 50.dp).padding(horizontal = 12.dp, vertical = 9.dp)) {
                     Icon(if (file.folder) folderIcon else fileIcon, if (file.folder) "Folder" else "File",
                         Modifier.size(20.dp), if (file.folder && state.online) colors.primary else colors.onSurfaceVariant)
-                    Text(file.path.substringAfterLast('/'), Modifier.weight(1f).padding(horizontal = 10.dp),
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (file.modified > 0 && (state.fileOrder == FileOrder.Recent || state.fileOrder == FileOrder.Oldest)) {
+                            Sub(android.text.format.DateUtils.formatDateTime(context, file.modified * 1000L,
+                                android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_SHOW_TIME or
+                                    android.text.format.DateUtils.FORMAT_ABBREV_MONTH))
+                        }
+                    }
                     if (file.folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), colors.onSurfaceVariant)
                     else Sub(file.size.pretty())
                 }

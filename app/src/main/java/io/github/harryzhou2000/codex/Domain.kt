@@ -254,7 +254,12 @@ data class Usage(val used: Long, val window: Long, val total: Long) {
 data class Asset(val digest: String, val name: String, val mime: String, val size: Long) {
     fun json() = obj("digest" to digest, "name" to name, "mime" to mime, "size" to size)
     companion object {
-        fun from(o: Json) = Asset(o.getString("digest"), o.str("name"), o.str("mime"), o.optLong("size"))
+        fun from(o: Json): Asset {
+            val name = o.str("name")
+            val stored = o.str("mime")
+            val mime = if (stored == "application/octet-stream" || stored.isBlank()) fileMediaType(name) else stored
+            return Asset(o.getString("digest"), name, mime, o.optLong("size"))
+        }
     }
 }
 /** Document sets keep sibling filenames so relative links survive both upload and offline playback. */

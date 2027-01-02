@@ -26,6 +26,7 @@ parser.add_argument("--serial", required=True)
 parser.add_argument("--codex", required=True, help="Absolute path of the native Codex executable")
 parser.add_argument("--sandbox", action="store_true", help="Use an isolated app server and run write tests")
 parser.add_argument("--media", action="store_true", help="Send selected emulator fixtures in the Windows sandbox")
+parser.add_argument("--reports", action="store_true", help="Check a linked HTML and Markdown tree over SFTP")
 parser.add_argument("--local-page", type=int, help="Also GET this test HTTP port on host loopback via SSH")
 parser.add_argument("--preview", action="store_true", help="Exercise the minified APK in the disposable Windows sandbox")
 parser.add_argument("--wsl", action="store_true", help="Run the isolated daemon in Ubuntu WSL with a Linux --codex binary")
@@ -46,10 +47,27 @@ def test(method, **kwargs):
     opts = [v for k, item in kwargs.items() for v in ["-e", k, str(item)]]
     out = adb("shell", "am", "instrument", "-w", *opts, "-e", "class",
               f"{app}.TransportTest#{method}", f"{app}.test/androidx.test.runner.AndroidJUnitRunner",
-              timeout=360 if args.media else 120)
+              timeout=360 if args.media or args.reports else 180)
     print(out, flush=True)
     if "OK (1 test)" not in out:
         raise RuntimeError(method)
+
+
+def reports(root):
+    for folder in ("html/css/theme", "docs", "static"):
+        (root / folder).mkdir(parents=True)
+    (root / "html/index.html").write_text(
+        '<link rel="stylesheet" href="css/main.css"><a href="../docs/intro.md">Chapter</a>')
+    (root / "html/css/main.css").write_text('@import "theme/colors.css";')
+    (root / "html/css/theme/colors.css").write_text(
+        '@import "../main.css";body{background:url("../../../static/blue%20%231.svg") no-repeat right top}')
+    (root / "static/blue #1.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>')
+    (root / "docs/intro.md").write_text(
+        '![Sample](../static/blue%20%231.svg)\n\n[Next](../html/notes.html)\n\n[Back](../html/index.html)')
+    pdf_link = '<p><embed src="../survey.pdf"></p>' if args.preview else ''
+    (root / "html/notes.html").write_text('<a href="../docs/data.txt">Open text</a>' + pdf_link)
+    (root / "docs/data.txt").write_text("Nested report attachment")
 
 
 def gallery(root):
@@ -109,8 +127,47 @@ def preview(tunnel, pin, clip):
             find("Files", True)
             find("Locations")
             find("Drive Z", True)
+            find("Sort files", True)
+            find("Largest first", True)
+            find("Sort files", True)
+            find("Name · A to Z", True)
             find("files", True)
             find("other.md")
+            if args.reports:
+                find("survey.pdf", True)
+                find("PDF page 1")
+                find("Next", True)
+                find("PDF page 2")
+                find("Close viewer", True)
+                find("bad.pdf", True)
+                find("Can’t preview this PDF. Download it to open in another app.")
+                find("Download")
+                find("Close viewer", True)
+                find("html", True)
+                find("index.html", True)
+                find("Chapter", True)
+                find("intro.md")
+                find("Sample", True)
+                find("blue #1.svg")
+                find("Close viewer", True)
+                find("intro.md")
+                find("Next", True)
+                find("notes.html")
+                find("Open survey.pdf", True)
+                find("PDF page 1")
+                find("Close viewer", True)
+                find("notes.html")
+                find("Open text", True)
+                find("Nested report attachment")
+                find("Close viewer", True)
+                find("notes.html")
+                find("Close viewer", True)
+                find("intro.md")
+                find("Back", True)
+                find("index.html")
+                find("Close viewer", True)
+                find("Exit files", True)
+                return
             find("Parent folder", True)
             find("files")
             find("Back", True)
@@ -325,7 +382,9 @@ async def main():
         raise ValueError("--local-page requires --media and a valid port")
     if args.preview and (not args.sandbox or args.wsl):
         raise ValueError("--preview requires --sandbox and a disposable local emulator")
-    test("provision", smoke=1)
+    if args.reports and (args.steer_cli or args.media or (args.preview and os.name != "nt")):
+        raise ValueError("Use --reports alone or with a Windows --preview sandbox")
+    test("provision", smoke=1, pdf=int(args.reports and args.preview))
     public = asyncssh.import_public_key(adb("shell", "run-as", app, "cat", "files/smoke.pub").strip())
     server = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
 
@@ -356,7 +415,7 @@ async def main():
             os.mkdir(os.path.join(root, "files"))
             # Native localImage paths must match the SFTP paths within the disposable chroot.
             prefix = b""
-            if args.media or args.preview or posix:
+            if args.media or args.preview or posix or (args.reports and not args.wsl):
                 prefix = ("/" + Path(root).resolve().as_posix().lstrip("/")).encode()
 
             class Files(asyncssh.SFTPServer):
@@ -387,6 +446,14 @@ async def main():
                 tunnel = adb("reverse", "tcp:0", f"tcp:{ssh.get_port()}").strip()
                 try:
                     if args.preview:
+                        if args.reports:
+                            files = Path(root) / "files"
+                            reports(files)
+                            pdf = subprocess.check_output(["adb", "-s", args.serial, "exec-out",
+                                                           "run-as", app, "cat", "files/smoke.pdf"], timeout=60)
+                            assert pdf.startswith(b"%PDF-")
+                            (files / "survey.pdf").write_bytes(pdf)
+                            (files / "bad.pdf").write_bytes(b"%PDF-1.7\x00broken")
                         (Path(root) / "isolated" / "project-marker.md").write_text("# Project files")
                         home = Path(root) / "isolated"
                         (home.parent / "files" / "other.md").write_text("# Other folder")
@@ -399,6 +466,11 @@ async def main():
                             await asyncio.to_thread(preview, tunnel, server.get_fingerprint(), clip)
                         if args.steer_cli:
                             assert steering.sends == 1
+                        return
+                    if args.reports:
+                        reports(Path(root) / "files")
+                        await asyncio.to_thread(test, "linkedReports", sshPort=tunnel, pin=server.get_fingerprint(),
+                                                reportRoot=prefix.decode() + "/files")
                         return
                     if args.media:
                         gallery(Path(root) / "files")

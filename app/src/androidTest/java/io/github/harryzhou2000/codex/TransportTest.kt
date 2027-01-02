@@ -22,6 +22,7 @@ class TransportTest {
     @Test fun provision() {
         assumeTrue(args.getString("smoke") == "1")
         context.filesDir.resolve("smoke.pub").writeText(Keys(context).publicLine())
+        if (args.getString("pdf") == "1") context.filesDir.resolve("smoke.pdf").writeBytes(samplePdf())
     }
     @Test fun previewHost() {
         assumeTrue(args.getString("preview") == "1")
@@ -38,9 +39,76 @@ class TransportTest {
         else {
             Keys(context).delete(id)
             context.filesDir.resolve("smoke.pub").delete()
+            context.filesDir.resolve("smoke.pdf").delete()
         }
         check(prefs.edit().remove("launchRemote").putString("hosts", updated.toString()).commit())
     }
+    @Test fun linkedReports() {
+        val root = args.getString("reportRoot") ?: return
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", args.getString("pin")!!,
+            ReadLocations(listOf(root)))
+        val keys = Keys(context)
+        val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "linked").toFile()
+        try {
+            runBlocking {
+                Remote(host) { keys.attach(it, host, byteArrayOf()) }.use { ssh ->
+                    val server = ssh.connect()
+                    val vault = Vault(cache)
+                    val entries = ssh.list("$root/html", listOf(root))
+                    assertTrue(entries.all { it.modified > 0 })
+                    assertEquals("css", FileOrder.Recent.sorted(entries).first().name)
+                    ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                        lateinit var session: SessionState
+                        scenario.onActivity { activity ->
+                            val app = ViewModelProvider(activity)[Workspace::class.java]
+                            session = SessionState(app, host, ssh, vault, server.str("platformOs"))
+                            app.session = session
+                            session.link("html/index.html", root, force = true)
+                        }
+                        suspend fun loaded(name: String): Opened = withTimeout(60000) {
+                            while (true) {
+                                check(session.app.notice.isEmpty()) { session.app.notice }
+                                val viewer = session.app.viewer
+                                if (viewer != null && viewer.asset.name == name && (!viewer.report || viewer.resourcesLoaded)) break
+                                delay(100)
+                            }
+                            checkNotNull(session.app.viewer)
+                        }
+                        fun follow(parent: Opened, ref: String) {
+                            val raw = vault.resolve(parent.asset)!!.readText()
+                            val page = Reader.page(raw, parent.asset.mime == "text/markdown")
+                            assertTrue(ref, ref in page.refs.values)
+                            scenario.onActivity { session.link(ref, parent.directory, fromReport = true) }
+                        }
+                        val top = loaded("index.html")
+                        val image = "$root/static/blue #1.svg"
+                        val graphic = checkNotNull(vault.lookup(top.manifestKey(image)))
+                        assertNotNull(vault.lookup(top.manifestKey("$root/html/css/theme/colors.css")))
+                        assertNull(vault.lookup("$root/docs/intro.md"))
+                        follow(top, "../docs/intro.md")
+                        val chapter = loaded("intro.md")
+                        assertSame(top, chapter.parent)
+                        assertEquals(graphic, vault.lookup(chapter.manifestKey(image)))
+                        follow(chapter, "../html/notes.html")
+                        val notes = loaded("notes.html")
+                        follow(notes, "../docs/data.txt")
+                        val text = loaded("data.txt")
+                        assertEquals("Nested report attachment", vault.resolve(text.asset)!!.readText())
+                        assertSame(notes, text.parent)
+                        assertSame(chapter, notes.parent)
+                        scenario.onActivity { session.app.viewer = chapter }
+                        follow(chapter, "../html/index.html")
+                        assertSame(top, loaded("index.html"))
+                        scenario.onActivity { session.app.disconnect() }
+                    }
+                }
+            }
+        } finally {
+            cache.deleteRecursively()
+            context.filesDir.resolve("smoke.pub").delete()
+        }
+    }
+
     @Test fun gallery() {
         assumeTrue(args.containsKey("galleryRoot"))
         val root = args.getString("galleryRoot")!!

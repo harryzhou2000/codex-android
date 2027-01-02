@@ -1,5 +1,7 @@
 package io.github.harryzhou2000.codex
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -47,15 +49,22 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         private set
     private var turnVersion = 0
     private var composer by mutableStateOf(state.vault.draft(id))
+    val editor = TextFieldState(composer.text)
+    var preparingImages by mutableIntStateOf(0)
     init { composer.files.forEach(state.vault::hold) }
     var draft: String
-        get() = composer.text
+        get() = editor.text.toString()
         set(value) { updateComposer(composer.copy(text = value)) }
     var files: List<Asset>
         get() = composer.files
-        set(value) { updateComposer(composer.copy(files = value)) }
+        set(value) { updateComposer(Draft(draft, value)) }
+
+    fun syncDraft() {
+        if (draft != composer.text) updateComposer(composer.copy(text = draft))
+    }
 
     private fun updateComposer(value: Draft) {
+        if (draft != value.text) editor.setTextAndPlaceCursorAtEnd(value.text)
         if (composer == value) return
         composer = value
         state.saveDraft(id, value)
@@ -494,7 +503,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     }
     private fun textPart(text: String) = obj("type" to "text", "text" to text, "text_elements" to JSONArray())
     fun submit(mode: String) {
-        if (!canSubmit(mode) || sending || inMutation || (draft.isBlank() && files.isEmpty())) return
+        if (!canSubmit(mode) || sending || inMutation || preparingImages > 0 || (draft.isBlank() && files.isEmpty())) return
         val helper = if (mode == "Steer" && canSteerWithoutJoin) state.steering else null
         val target = active
         val connection = state.remote

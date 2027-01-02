@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.*
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
@@ -114,7 +115,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         if (host.id == session?.host?.id) disconnect()
         hosts = hosts.filterNot { it.id == host.id }
         if (host.id in remoteOrder) saveOrder(remoteOrder - host.id)
-        prefs.edit().remove(host.id.digest()).remove("send/${host.id}")
+        prefs.edit().remove(host.id.digest()).remove("send/${host.id}").remove("files/${host.id}")
             .putString("hosts", JSONArray(hosts.map(Host::json)).toString()).apply()
         task {
             withContext(Dispatchers.IO) {
@@ -122,6 +123,13 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 storage.resolve(host.id.digest()).deleteRecursively()
             }
         }
+    }
+    fun fileOrder(id: String): FileOrder {
+        val saved = prefs.getString("files/$id", null)
+        return FileOrder.entries.firstOrNull { it.name == saved } ?: FileOrder.Name
+    }
+    fun saveFileOrder(id: String, order: FileOrder) {
+        prefs.edit { putString("files/$id", order.name) }
     }
     fun task(action: suspend CoroutineScope.() -> Unit) = viewModelScope.launch {
         try { action() } catch (e: CancellationException) { throw e }
@@ -212,18 +220,65 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         }
     }
     fun cancelTransfer() { transferJob?.cancel() }
-    fun pick(chat: Chat, uris: List<Uri>) = transfer("Preparing attachments") {
-        uris.forEach { uri ->
-            val asset = withContext(Dispatchers.IO) {
-                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+    private suspend fun attach(chat: Chat, uri: Uri, imageOnly: Boolean) {
+        val asset = withContext(Dispatchers.IO) {
+            val type = resolver.getType(uri).orEmpty()
+            val display = try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                     if (it.moveToFirst()) it.getString(0) else null
-                } ?: "attachment"
-                checkNotNull(resolver.openInputStream(uri)).use {
-                    chat.state.vault.ingest(it, name, resolver.getType(uri).orEmpty()) { ensureActive() }
                 }
+            } catch (_: IllegalArgumentException) { null }
+            val name = display.orEmpty().ifBlank { "attachment" }
+            if (imageOnly) require(type.startsWith("image/") || fileMediaType(name).startsWith("image/"))
+            val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(type)
+            val filename = if (ext != null && '.' !in name) "$name.$ext" else name
+            checkNotNull(resolver.openInputStream(uri)).use {
+                chat.state.vault.ingest(it, filename, type) { ensureActive() }
             }
-            chat.state.vault.hold(asset)
-            chat.files = chat.files + asset
+        }
+        // Clipboard providers often reuse "image.png" for every item. Preserve
+        // distinct names when the images accompany a document upload.
+        var attachment = asset
+        if (imageOnly) {
+            val names = chat.files.map { it.name.lowercase() }.toSet()
+            val stem = asset.name.substringBeforeLast('.')
+            val suffix = asset.name.removePrefix(stem)
+            var n = 2
+            while (attachment.name.lowercase() in names) {
+                attachment = asset.copy(name = "$stem (${n++})$suffix")
+            }
+        }
+        chat.state.vault.hold(attachment)
+        chat.files = chat.files + attachment
+    }
+    fun pick(chat: Chat, uris: List<Uri>) = transfer("Preparing attachments") {
+        uris.forEach { attach(chat, it, false) }
+    }
+
+    // Keyboards can commit several separate clips before the first image
+    // finishes copying. Keep both the clips and each clip's items in order.
+    private val pasteLock = Mutex()
+    fun pasteImages(chat: Chat, uris: List<Uri>, grant: Any? = null) {
+        if (chat.sending) return
+        if (uris.isEmpty()) { notice = "No images on the clipboard."; return }
+        chat.state.job {
+            chat.preparingImages++
+            try {
+                pasteLock.withLock {
+                    var skipped = 0
+                    for (uri in uris) {
+                        if (uri.scheme != "content") { skipped++; continue }
+                        try { attach(chat, uri, true) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { skipped++ }
+                    }
+                    if (skipped > 0) notice = "Couldn’t paste $skipped of ${uris.size} items. Select the images with Photos and videos to retry."
+                }
+            } finally {
+                // Some IMEs tie temporary read access to the committed content.
+                java.lang.ref.Reference.reachabilityFence(grant)
+                chat.preparingImages--
+            }
         }
     }
     override fun onCleared() { disconnect() }
@@ -244,8 +299,12 @@ internal fun sourceLink(ref: String, path: String?): String? {
     return Uri.encode(hostPath, "/:") + suffix
 }
 
-data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false,
-                  val link: String? = sourceLink(origin, origin), val parent: Opened? = null)
+class Opened(val asset: Asset, val origin: String, val revision: Long = 0, val play: Boolean = false,
+             val link: String? = sourceLink(origin, origin), val parent: Opened? = null) {
+    val report = asset.mime == "text/html" || asset.mime == "text/markdown"
+    var scrollY = 0
+    var resourcesLoaded = false
+}
 
 class SessionState(
     val app: Workspace, host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
@@ -290,6 +349,12 @@ class SessionState(
     var chat by mutableStateOf<Chat?>(null)
     var folder by mutableStateOf("")
     var entries by mutableStateOf(listOf<Entry>())
+    var fileOrder by mutableStateOf(app.fileOrder(host.id))
+        private set
+    fun sortFiles(order: FileOrder) {
+        fileOrder = order
+        app.saveFileOrder(host.id, order)
+    }
     var directoryBusy by mutableStateOf(false)
     var fileProject by mutableStateOf<ThreadRow?>(null)
     var extraFolders by mutableStateOf(emptySet<String>())
@@ -605,6 +670,7 @@ class SessionState(
         }
     }
     fun flushDrafts() {
+        chats.values.forEach(Chat::syncDraft)
         try { vault.flushDrafts() } catch (e: Exception) { app.notice = "Draft save failed. ${e.display()}" }
     }
 
@@ -831,12 +897,18 @@ class SessionState(
         val current = app.viewer
         app.transfer("Opening file") {
             val path = resolve(ref, base)
+            if (fromReport && !force && current != null) {
+                val previous = generateSequence(current) { it.parent }
+                    .firstOrNull { RemotePath.key(it.origin) == RemotePath.key(path) }
+                if (previous != null) {
+                    app.viewer = previous
+                    return@transfer
+                }
+            }
             fun display(asset: Asset) {
                 if (current !== app.viewer) return
-                // Keep the report alive under a full-size image or player so
-                // closing it returns to the same scroll position.
                 val parent = when {
-                    fromReport && asset.mime !in setOf("text/html", "text/markdown") -> current
+                    fromReport -> current
                     force -> current?.parent
                     else -> null
                 }

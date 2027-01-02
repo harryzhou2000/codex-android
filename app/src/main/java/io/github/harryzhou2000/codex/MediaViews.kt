@@ -3,12 +3,15 @@ package io.github.harryzhou2000.codex
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.view.ViewGroup.LayoutParams
 import android.webkit.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -60,9 +63,6 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
 }
 
 @Composable fun Picture(file: File, alt: String, full: Boolean, modifier: Modifier, thumbnail: Boolean = false) {
-    var scale by remember(file) { mutableFloatStateOf(1f) }
-    var x by remember(file) { mutableFloatStateOf(0f) }
-    var y by remember(file) { mutableFloatStateOf(0f) }
     var failed by remember(file) { mutableStateOf(false) }
     val image by produceState<Bitmap?>(null, file, full, thumbnail) {
         value = withContext(Dispatchers.IO) { decode(file, when { full -> 3072; thumbnail -> 256; else -> 480 }) }
@@ -72,10 +72,17 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
     if (bmp == null) Box(if (full) modifier else modifier.size(108.dp).background(colors.surfaceContainer),
         contentAlignment = Alignment.Center) {
         if (failed) Sub("Image unavailable") else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-    } else Image(bmp.asImageBitmap(), alt, if (thumbnail) modifier else if (!full) modifier
+    } else if (full) ZoomablePicture(bmp, alt, modifier)
+    else Image(bmp.asImageBitmap(), alt, if (thumbnail) modifier else modifier
         .widthIn(max = 136.dp).heightIn(max = 112.dp)
-        .aspectRatio((bmp.width.toFloat() / bmp.height).coerceIn(.64f, 2.2f))
-        else modifier.pointerInput(file) {
+        .aspectRatio((bmp.width.toFloat() / bmp.height).coerceIn(.64f, 2.2f)), contentScale = ContentScale.Crop)
+}
+
+@Composable internal fun ZoomablePicture(bmp: Bitmap, alt: String, modifier: Modifier) {
+    var scale by remember(bmp) { mutableFloatStateOf(1f) }
+    var x by remember(bmp) { mutableFloatStateOf(0f) }
+    var y by remember(bmp) { mutableFloatStateOf(0f) }
+    Image(bmp.asImageBitmap(), alt, modifier.pointerInput(bmp) {
         detectTransformGestures { _, pan, zoom, _ ->
             scale = (scale * zoom).coerceIn(1f, 7f)
             val maxX = size.width * (scale - 1) / 2
@@ -83,7 +90,7 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
             x = (x + pan.x).coerceIn(-maxX, maxX)
             y = (y + pan.y).coerceIn(-maxY, maxY)
         }
-    }.graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y), contentScale = if (full) ContentScale.Fit else ContentScale.Crop)
+    }.graphicsLayer(scaleX = scale, scaleY = scale, translationX = x, translationY = y), contentScale = ContentScale.Fit)
 }
 
 @Composable fun DownloadFile(state: SessionState, asset: Asset) {
@@ -143,7 +150,8 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     val path = remember(ref, base) { runCatching { state.resolve(ref, base) }.getOrNull() }
     var asset by remember(path, ref, part.asset) { mutableStateOf(part.asset) }
     var play by remember(path, ref) { mutableStateOf(false) }
-    val kind = asset?.mime?.substringBefore('/') ?: when (part.type) {
+    val kind = if ((asset?.mime ?: mediaType(ref)) == "image/svg+xml") "file"
+        else asset?.mime?.substringBefore('/') ?: when (part.type) {
         "image", "audio", "video" -> part.type
         else -> (path?.let { fileMediaType(it) } ?: mediaType(ref)).substringBefore('/')
     }
@@ -226,7 +234,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
 @Composable fun Viewer(state: SessionState, opened: Opened) {
     val asset = opened.asset
     val file = remember(asset) { state.vault.resolve(asset) }
-    val doc = asset.mime in setOf("text/markdown", "text/html")
+    val doc = opened.report
     var pinned by remember(opened) { mutableStateOf(if (doc) state.vault.pinnedPage(asset, opened.origin) else state.vault.pinned(asset)) }
     var dependencies by remember(opened) { mutableStateOf<List<Asset>?>(null) }
     var source by remember(opened) { mutableStateOf(false) }
@@ -248,28 +256,26 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
                         Icon(if (pinned) IconSet.Favorite else IconSet.FavoriteBorder, "Keep offline", Modifier.size(22.dp))
                     }
                 }
+                if (state.app.viewer === opened && state.app.transfer.isNotBlank()) {
+                    Line(Modifier.padding(horizontal = 16.dp)) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Sub(state.app.transfer, Modifier.weight(1f).padding(start = 10.dp))
+                        TextButton(state.app::cancelTransfer) { Text("Cancel") }
+                    }
+                }
                 Box(Modifier.weight(1f).fillMaxWidth().clip(androidx.compose.ui.graphics.RectangleShape),
                     contentAlignment = Alignment.Center) {
                     if (file == null) Text("File no longer cached")
                     else when {
+                        asset.mime == "image/svg+xml" -> SvgPreview(state, opened)
                         asset.mime.startsWith("image/") -> Picture(file, asset.name, true, Modifier.fillMaxSize())
                         asset.mime.startsWith("audio/") || asset.mime.startsWith("video/") ->
                             MediaCard(state, asset, opened.origin, asset.name, asset.mime.startsWith("video/"),
                                 start = opened.play, expanded = true)
-                        asset.size > 4_194_304 -> Text("File too large for text preview")
-                        else -> {
-                            val text by produceState("", file) { value = withContext(Dispatchers.IO) { file.readText() } }
-                            if (doc && !source && text.isNotEmpty()) key(opened) {
-                                Document(state, opened, text) { loaded ->
-                                    dependencies = loaded
-                                    if (pinned) state.vault.savePage(asset, opened.origin, loaded, true)
-                                }
-                            }
-                            else androidx.compose.foundation.text.selection.SelectionContainer {
-                                Text(text.take(300000), Modifier.fillMaxSize()
-                                    .verticalScroll(rememberScrollState(), overscrollEffect = rememberEdge()).padding(14.dp),
-                                    fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                            }
+                        asset.mime == "application/pdf" || fileMediaType(asset.name) == "application/pdf" -> PdfPreview(file)
+                        else -> FilePreview(state, opened, file, doc && !source) { loaded ->
+                            dependencies = loaded
+                            if (pinned) state.vault.savePage(asset, opened.origin, loaded, true)
                         }
                     }
                 }
@@ -291,35 +297,84 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
     }
 }
 
-@Composable private fun Document(state: SessionState, opened: Opened, text: String, readyAssets: (List<Asset>) -> Unit) {
-    val page by produceState<Reader.Page?>(null, text) {
-        value = withContext(Dispatchers.Default) { Reader.page(text, opened.asset.mime == "text/markdown") }
+private data class Preview(val text: String = "", val pdf: Boolean = false, val error: String = "")
+
+private fun readPreview(file: File): Preview = file.inputStream().buffered().use { stream ->
+    // Old cache entries or extensionless downloads may have no usable MIME type.
+    val header = ByteArray(1024)
+    stream.mark(header.size)
+    val size = stream.read(header).coerceAtLeast(0)
+    if (String(header, 0, size, Charsets.ISO_8859_1).trimStart().startsWith("%PDF-")) return Preview(pdf = true)
+    if ((0 until size).any { header[it] == 0.toByte() })
+        return Preview(error = "No preview for this file type. Download it to open in another app.")
+    if (file.length() > 4_194_304) return Preview(error = "File too large for text preview")
+    stream.reset()
+    Preview(stream.reader().readText())
+}
+
+@Composable private fun FilePreview(state: SessionState, opened: Opened, file: File, renderDocument: Boolean,
+                                    readyAssets: (List<Asset>) -> Unit) {
+    val preview by produceState<Preview?>(null, file) {
+        value = withContext(Dispatchers.IO) {
+            try { readPreview(file) } catch (_: java.io.IOException) { Preview(error = "Couldn’t read the cached file.") }
+        }
     }
+    val content = preview ?: return
+    when {
+        content.pdf -> PdfPreview(file)
+        content.error.isNotBlank() -> Text(content.error, Modifier.padding(20.dp))
+        renderDocument -> Document(state, opened, content.text, readyAssets)
+        else -> {
+            // Avoid a single unbounded text layout for very long logs and source files.
+            val lines = remember(content) {
+                content.text.take(300000).lineSequence().flatMap {
+                    it.ifEmpty { " " }.chunked(2048)
+                }.toList()
+            }
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp)) {
+                    items(lines) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 13.sp) }
+                    if (content.text.length > 300000) item { Sub("Preview truncated. Download to read the full file.") }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun Document(state: SessionState, opened: Opened, text: String, readyAssets: (List<Asset>) -> Unit) {
+    var failed by remember(opened) { mutableStateOf(false) }
+    val page by produceState<Reader.Page?>(null, text) {
+        try { value = withContext(Dispatchers.Default) { Reader.page(text, opened.asset.mime == "text/markdown") } }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { failed = true }
+    }
+    if (failed) Text("Couldn’t display this document. Try Source or Download.", Modifier.padding(20.dp))
     val document = page ?: return
-    val dir = opened.directory
-    val objects = remember(document) { document.resources.associateWith { CompletableDeferred<Asset?>() } }
+    val objects = remember(document) { document.resources.associateWith { CompletableDeferred<ReportFile?>() } }
+    val held = remember(document) { mutableListOf<Asset>() }
+    val resources = remember(document) { ReportResources(state, opened) { state.vault.hold(it); held.add(it) } }
+    DisposableEffect(objects) {
+        onDispose { objects.values.forEach { it.complete(null) } }
+    }
     var count by remember { mutableIntStateOf(0) }
     var missing by remember { mutableIntStateOf(document.omitted) }
     // Stream the page immediately. Only embedded assets enter the queue, in
     // document order, and each WebView worker waits for just its own entry.
     LaunchedEffect(objects) {
-        val held = mutableListOf<Asset>()
         try {
             withContext(Dispatchers.IO) {
-                val resources = ReportResources(state, opened)
                 for ((key, result) in objects) {
                     ensureActive()
-                    val asset = try { resources.read(document.refs.getValue(key)) }
+                    val file = try { resources.prepare(document.refs.getValue(key)) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { null }
-                    if (asset != null) {
-                        state.vault.hold(asset)
-                        held.add(asset)
-                    } else missing++
-                    result.complete(asset)
+                    if (file == null) missing++
+                    result.complete(file)
                     count++
                 }
             }
+            missing += resources.missing
+            opened.resourcesLoaded = true
             readyAssets(held.toList())
             awaitCancellation()
         } finally {
@@ -332,24 +387,37 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
             progress = { count.toFloat() / objects.size }, modifier = Modifier.fillMaxWidth())
         else if (missing > 0) Sub("$missing unavailable · Open a file to check access or retry",
             Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
-        ReportWebView(state, document, dir, objects)
+        ReportWebView(state, opened, document) { key ->
+            objects[key]?.let { runBlocking { it.await() } } ?: resources.nested[key]
+        }
     }
 }
 
+@Composable private fun SvgPreview(state: SessionState, opened: Opened) {
+    // Load as an image subresource, never as a top-level interactive SVG document.
+    val page = remember { Reader.page("""<style>body{margin:0}img{display:block;width:100%;height:100vh;object-fit:contain}</style>
+        <img src="picture.svg" alt="Vector image">""", false).copy(refs = emptyMap()) }
+    ReportWebView(state, opened, page) { if (it in page.resources) ReportFile(opened.asset) else null }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
-@Composable private fun ReportWebView(state: SessionState, document: Reader.Page, dir: String,
-                                      objects: Map<String, CompletableDeferred<Asset?>>) {
+@Composable private fun ReportWebView(state: SessionState, opened: Opened, document: Reader.Page,
+                                      resource: (String) -> ReportFile?) {
     AndroidView(factory = { context ->
         val loader = WebViewAssetLoader.Builder().addPathHandler("/report/") { path ->
             if (path == "index.html") WebResourceResponse("text/html", "utf-8", document.html.byteInputStream()) else null
         }.addPathHandler("/asset/") { path ->
-            val pending = objects["/asset/$path"] ?: return@addPathHandler null
             // WebView calls shouldInterceptRequest on a worker thread.
-            val asset = runBlocking { pending.await() } ?: return@addPathHandler null
+            val result = resource("/asset/$path") ?: return@addPathHandler null
+            result.stylesheet?.let { return@addPathHandler WebResourceResponse("text/css", "UTF-8", it.inputStream()) }
+            val asset = result.asset
             val file = state.vault.resolve(asset) ?: return@addPathHandler null
-            WebResourceResponse(asset.mime, if (asset.mime == "text/css") "UTF-8" else null, file.inputStream())
+            WebResourceResponse(asset.mime, null, file.inputStream())
         }.build()
         WebView(context).apply {
+            // WebView uses the Android layout parameters to size the CSS viewport,
+            // even when Compose has measured the containing dialog at full size.
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             settings.javaScriptEnabled = false
             settings.domStorageEnabled = false
             settings.allowFileAccess = false
@@ -361,6 +429,9 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (opened.scrollY > 0) view.post { view.scrollTo(0, opened.scrollY) }
+                }
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
                     runCatching { loader.shouldInterceptRequest(request.url) }.getOrNull()
                         ?: WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
@@ -369,14 +440,14 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
                     val path = request.url.path ?: return true
                     if (request.isForMainFrame && request.hasGesture() &&
                         request.url.toString() == Reader.ORIGIN + path)
-                        document.refs[path]?.let { state.link(it, dir, fromReport = true) }
+                        document.refs[path]?.let { state.link(it, opened.directory, fromReport = true) }
                     return true
                 }
             }
             loadUrl(Reader.ORIGIN + "/report/index.html")
         }
     }, modifier = Modifier.fillMaxSize(), onRelease = {
-        objects.values.forEach { pending -> pending.complete(null) }
+        opened.scrollY = it.scrollY
         it.stopLoading()
         it.destroy()
     })
