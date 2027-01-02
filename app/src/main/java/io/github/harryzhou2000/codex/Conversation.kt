@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -158,14 +159,12 @@ import kotlinx.coroutines.withContext
             "changes" -> "edit"
             "image" -> "image"
             "agents" -> "agent"
-            "summary" -> "summary"
             "search" -> "search"
             "command" -> "command"
             else -> "tool"
         }
         val plural = when {
             count == 1 -> label
-            label == "summary" -> "summaries"
             label == "search" -> "searches"
             else -> label + "s"
         }
@@ -210,7 +209,6 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
             "agents" -> branchIcon
             "changes" -> fileIcon
             "search" -> IconSet.Search
-            "summary" -> queueIcon
             else -> IconSet.Build
         }
         val fill by animateColorAsState(if (expanded) colors.surfaceContainer else Color.Transparent,
@@ -320,14 +318,29 @@ internal val copyIcon = androidx.compose.ui.graphics.vector.ImageVector.Builder(
                 }
                 if (message.delivery.isNotEmpty()) Sub(message.delivery)
             }
-            if (showMenu && !beside) Row {
+            if (!beside) Row(verticalAlignment = Alignment.CenterVertically) {
                 if (!user && message.text.isNotBlank()) IconButton({ context.copyValue(message.text) }) {
                     Icon(copyIcon, "Copy response", Modifier.size(17.dp), tint = colors.onSurfaceVariant)
                 }
-                MessageMenu(chat, message)
+                if (showMenu) MessageMenu(chat, message)
+                if (!user) MessageTime(message)
             }
         }
     }
+}
+
+@Composable private fun MessageTime(message: Message) {
+    val context = LocalContext.current
+    val time = message.timeMs ?: remember(message.turn) { message.approximateTime() } ?: return
+    val label = remember(time, androidx.compose.ui.platform.LocalConfiguration.current) {
+        val date = if (android.text.format.DateUtils.isToday(time)) 0 else
+            android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_ABBREV_MONTH
+        android.text.format.DateUtils.formatDateTime(context, time, android.text.format.DateUtils.FORMAT_SHOW_TIME or date)
+    }
+    val approximate = message.timeMs == null
+    Text(if (approximate) "≈ $label" else label, Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {
+        contentDescription = if (approximate) "Turn started around $label" else "Message time $label"
+    }, color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable private fun MessageMenu(chat: Chat, message: Message) {
@@ -362,15 +375,34 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
     }
 }.build()
 
+@Composable private fun DraftPhoto(chat: Chat, asset: Asset, index: Int) {
+    val file = remember(chat.state.vault, asset) { chat.state.vault.resolve(asset) }
+    Box(Modifier.size(70.dp)) {
+        val thumb = Modifier.align(Alignment.BottomStart).size(62.dp).clip(RoundedCornerShape(14.dp))
+            .background(colors.surfaceContainerLow)
+        if (file != null) {
+            Picture(file, "Preview ${asset.name}", false, thumb.clickable(role = Role.Button,
+                onClickLabel = "Open preview") { chat.state.show(asset) }, thumbnail = true)
+        } else Box(thumb, contentAlignment = Alignment.Center) {
+            Icon(photoIcon, "Missing ${asset.name}", tint = colors.onSurfaceVariant)
+        }
+        Box(Modifier.align(Alignment.TopEnd).size(34.dp).clip(CircleShape)
+            .clickable(enabled = !chat.sending, role = Role.Button) { chat.removeFile(index) },
+            contentAlignment = Alignment.Center) {
+            Icon(IconSet.Close, "Remove ${asset.name}", Modifier.size(23.dp)
+                .background(colors.surfaceContainerLow, CircleShape).border(1.dp, colors.outlineVariant, CircleShape)
+                .padding(4.dp), tint = colors.onSurface)
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable fun Composer(chat: Chat, browse: () -> Unit, options: () -> Unit, sheet: (String) -> Unit) {
     val state = chat.state
-    var confirm by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var choosing by remember(chat.active, chat.row.active, chat.joined, chat.canSteerWithoutJoin) { mutableStateOf(false) }
     fun send(mode: String) {
         choosing = false
-        if (!state.demo && chat.files.isNotEmpty()) confirm = Triple(mode, chat.active, chat.joined)
-        else chat.submit(mode)
+        chat.submit(mode)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         if (it.isNotEmpty()) chat.state.app.pick(chat, it)
@@ -392,25 +424,31 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
     val canSteer = chat.canSteer
     val available = when (intent) { "Queue" -> canQueue; "Steer" -> canSteer; else -> true }
     var focused by remember { mutableStateOf(false) }
-    val divider by animateColorAsState(if (focused) colors.primary.copy(alpha = .48f) else colors.outlineVariant,
+    val outline by animateColorAsState(if (focused) colors.primary.copy(alpha = .74f) else colors.outlineVariant,
         tween(180), label = "Composer focus")
-    val sendColor by animateColorAsState(if (ready) colors.primary else colors.surfaceContainer,
+    val composerColor = lerp(colors.surfaceContainer, colors.primary, .075f)
+    val controlColor = colors.surfaceContainerLow
+    val sendColor by animateColorAsState(if (ready) colors.primary else controlColor,
         tween(150), label = "Send availability")
-    val controlColor = colors.surfaceContainer
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 7.dp)) {
-        HorizontalDivider(Modifier.padding(horizontal = 5.dp), color = divider)
-        Column(Modifier.padding(top = 3.dp)) {
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(25.dp), color = composerColor, contentColor = colors.onSurface,
+        border = BorderStroke(1.dp, outline)) {
+        Column(Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) {
             AnimatedVisibility(chat.files.isNotEmpty(), enter = expandVertically(tween(160)) + fadeIn(tween(130)),
                 exit = shrinkVertically(tween(140)) + fadeOut(tween(90))) {
-                Strip {
-                    chat.files.forEachIndexed { i, file ->
+                LazyRow(contentPadding = PaddingValues(horizontal = 6.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    itemsIndexed(chat.files) { i, file ->
+                        if (file.mime.startsWith("image/")) {
+                            DraftPhoto(chat, file, i)
+                            return@itemsIndexed
+                        }
                         Surface({ chat.removeFile(i) }, enabled = !chat.sending, shape = RoundedCornerShape(12.dp),
-                            color = colors.surfaceContainer, contentColor = colors.onSurface) {
+                            color = controlColor, contentColor = colors.onSurface) {
                             Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp).clearAndSetSemantics {
                                 contentDescription = "Remove ${file.name}"
                             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Icon(if (file.mime.startsWith("image/")) photoIcon else fileIcon, null,
-                                    Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                                Icon(fileIcon, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
                                 Text(file.name, Modifier.widthIn(max = 165.dp), maxLines = 1, fontSize = 14.sp,
                                     overflow = TextOverflow.Ellipsis)
                                 Icon(IconSet.Close, null, Modifier.size(16.dp))
@@ -420,9 +458,9 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                 }
             }
             BasicTextField(chat.draft, { chat.draft = it }, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
-                .padding(horizontal = 6.dp, vertical = 10.dp),
+                .padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = 7.dp),
                 textStyle = LocalTextStyle.current.copy(color = colors.onSurface, fontSize = 16.sp,
-                    lineHeight = 24.sp, letterSpacing = 0.sp), enabled = !chat.sending, maxLines = 6,
+                    lineHeight = 23.sp, letterSpacing = 0.sp), enabled = !chat.sending, maxLines = 3,
                 cursorBrush = SolidColor(colors.primary), decorationBox = { inner ->
                     if (chat.draft.isEmpty()) Text(when {
                         state.demo -> "Write Markdown or add media…"
@@ -532,20 +570,6 @@ private val sendArrow = ImageVector.Builder("Send", 24.dp, 24.dp, 24f, 24f).appl
                     }
                 }
             }
-        }
-    }
-    confirm?.let { (requested, target, joined) ->
-        val detail = chat.files.joinToString("\n") {
-            val kind = it.mime.substringBefore('/')
-            val direct = (joined || requested != "Steer") && kind in listOf("image", "audio") && kind in chat.capabilities
-            it.name + " · " + if (direct) "Model input" else "Host file link only"
-        }
-        val linked = if (chat.files.any { it.mime == "text/html" || it.mime == "text/markdown" })
-            "\n\nSelect sibling files together to preserve relative links. Filenames will be kept." else ""
-        Confirm("Upload and ${requested.lowercase()}?", "${chat.state.host.display}\n${chat.row.title}\n\n$detail$linked\n\nFiles stay in ${state.remote?.uploadDirectory ?: state.host.upload}. File links do not send the media as model input.", "Continue", { confirm = null }) {
-            confirm = null
-            if (target == chat.active && joined == chat.joined && (requested != "Steer" || chat.canSteer)) chat.submit(requested)
-            else chat.state.app.notice = "Turn changed. Review the draft."
         }
     }
 }

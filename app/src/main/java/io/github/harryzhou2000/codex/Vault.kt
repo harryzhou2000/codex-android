@@ -58,11 +58,11 @@ class Vault(private val root: File, initialBudget: Long = DEFAULT_CACHE_BYTES) {
     private val index = File(root, "index").apply { mkdirs() }
     // The vault already partitions by profile, host key, account and Codex home.
     // A changed profile boundary must not inherit older extra folders.
-    fun folders(host: Host): Set<String> = read("folders/${host.root}")?.let { data ->
+    fun folders(host: Host): Set<String> = read(host.readable.grantKey)?.let { data ->
         JSONArray(data).strings().mapNotNull(RemotePath::grantable).toSet()
     }.orEmpty()
     fun saveFolders(host: Host, folders: Set<String>) {
-        save("folders/${host.root}", JSONArray(folders.toList()).toString())
+        save(host.readable.grantKey, JSONArray(folders.toList()).toString())
     }
 
     private val draftFile = File(root, "drafts")
@@ -190,8 +190,11 @@ class Vault(private val root: File, initialBudget: Long = DEFAULT_CACHE_BYTES) {
     fun save(key: String, text: String) = atomicText(File(index, key.digest()), text)
     fun read(key: String) = File(index, key.digest()).takeIf { it.isFile }?.readText()
     fun persist(thread: String, messages: List<Message>) =
-        save("history/$thread", JSONArray(messages.takeLast(600).map(Message::json)).toString())
-    fun history(thread: String) = read("history/$thread")?.let { JSONArray(it).objects().map(Message::from) }.orEmpty()
+        save("history/$thread", JSONArray(messages.filterNot { it.role == "summary" }.takeLast(600).map(Message::json)).toString())
+    fun history(thread: String) = read("history/$thread")?.let {
+        // Pre-0.1.10 snapshots stored reasoning summaries as expandable actions.
+        JSONArray(it).objects().filterNot { item -> item.str("role") == "summary" }.map(Message::from)
+    }.orEmpty()
 
     private fun atomicText(file: File, value: String) {
         val tmp = File.createTempFile("index", ".new", file.parentFile)

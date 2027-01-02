@@ -58,30 +58,50 @@ private class Pin(private val expected: String) : HostKeyRepository {
 }
 
 object RemotePath {
-    private val drive = Regex("^/?[a-zA-Z]:/")
+    private val drive = Regex("^/?[a-zA-Z]:(?:/|$)")
+    private val separators = Regex("/{2,}")
     fun absolute(value: String): String {
         val raw = value.replace('\\', '/').let {
             if (it.startsWith("//?/") && drive.containsMatchIn(it.drop(4))) it.drop(4) else it
         }
         require((raw.startsWith('/') || drive.containsMatchIn(raw)) && !raw.startsWith("//")) { "Use an absolute host path" }
-        val s = if (drive.containsMatchIn(raw)) "/" + raw.trimStart('/') else raw
+        val windows = drive.containsMatchIn(raw)
+        val s = if (windows) "/" + raw.trimStart('/').replaceFirstChar { it.uppercaseChar() } else raw
         require(s.split('/').drop(1).withIndex().none { (i, p) ->
             p == ".." || p == "." || p.any { it in "*?[]\u0000" || it.code < 32 } ||
-                (':' in p && !(i == 0 && drive.containsMatchIn(s)))
+                (windows && (p.endsWith(' ') || p.endsWith('.') || p.any { it in "\"<>|" })) ||
+                (':' in p && !(i == 0 && windows))
         }) { "Unsafe host path" }
-        val trimmed = s.trimEnd('/').ifEmpty { "/" }
-        return if (drive.containsMatchIn(s) && trimmed.length == 3) "$trimmed/" else trimmed
+        val trimmed = s.trimEnd('/').ifEmpty { "/" }.replace(separators, "/")
+        return if (windows && trimmed.length == 3) "$trimmed/" else trimmed
+    }
+    // Strip clipboard quoting only for typed settings, never for SFTP filenames.
+    fun location(input: String): String? = runCatching {
+        absolute(input.trim().removeSurrounding("\"").removeSurrounding("'"))
+    }.getOrNull()
+
+    fun key(path: String) = if (drive.containsMatchIn(path)) path.lowercase() else path
+    fun isDrive(path: String) = drive.containsMatchIn(path) && path.trim('/').length == 2
+    fun parent(path: String): String {
+        val current = absolute(path)
+        if (isDrive(current)) return current
+        return absolute(current.substringBeforeLast('/').ifEmpty { "/" })
     }
     fun grantable(folder: String): String? = runCatching { absolute(folder) }.getOrNull()
-        ?.takeUnless { it == "/" || (drive.containsMatchIn(it) && it.length == 4) }
+        ?.takeUnless { it == "/" || isDrive(it) }
 
     fun within(root: String, path: String): Boolean {
+        if (root == "/") return path.startsWith('/') && !path.startsWith("//") && !drive.containsMatchIn(path)
         val r = root.trimEnd('/')
-        return r.isNotEmpty() && (path == r || path.startsWith("$r/"))
+        val windows = drive.containsMatchIn(root)
+        return r.isNotEmpty() && (path.equals(r, ignoreCase = windows) || path.startsWith("$r/", ignoreCase = windows))
     }
+    fun readRoot(path: String, folders: Collection<String>): String? =
+        folders.firstOrNull { within(it, path) }
+
     fun join(base: String, relative: String): String {
         val name = relative.replace('\\', '/').removePrefix("./")
-        return absolute(if (name.startsWith('/') || drive.containsMatchIn(name)) name else "$base/$name")
+        return absolute(if (name.startsWith('/') || drive.containsMatchIn(name)) name else "${base.trimEnd('/', '\\')}/$name")
     }
     // Only links have URL-style dot segments. Roots and SFTP operations still
     // require strict absolute paths, and access is checked on the final target.
@@ -112,6 +132,16 @@ object RemotePath {
     fun native(path: String) = if (drive.containsMatchIn(path)) path.removePrefix("/").replace('/', '\\') else path
 }
 
+internal fun standardLocations(windows: Boolean, sshHome: String?, codexHome: String?,
+                               drives: Iterable<String> = emptyList()): List<String> {
+    val home = sshHome?.let(RemotePath::location)
+    if (!windows) return listOfNotNull(home, "/").distinct()
+    // Some SFTP servers cannot enumerate "/" but still expose the login and daemon drives.
+    val known = listOfNotNull(home, codexHome?.let(RemotePath::location))
+        .filter { it.getOrNull(2) == ':' }.map { it.take(4) }
+    return (known + drives.mapNotNull(RemotePath::location).filter(RemotePath::isDrive)).distinct().sorted()
+}
+
 class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable {
     private val ssh = JSch()
     private val session: Session = ssh.getSession(host.user, host.address, host.port)
@@ -124,7 +154,7 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     internal var steering: Steering? = null
         private set
 
-    var uploadDirectory: String = host.upload
+    var uploadDirectory: String = RemotePath.location(host.upload)?.let(RemotePath::native) ?: host.upload
         private set
 
     suspend fun connect(): Json {
@@ -193,19 +223,21 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
         } finally { channel.disconnect() }
     }
 
-    private val configuredRoot = runCatching { RemotePath.absolute(host.root) }.getOrNull()?.takeUnless { it == "/" }
-    fun readRoot(path: String, folders: Collection<String> = emptyList()): String? =
-        configuredRoot?.takeIf { RemotePath.within(it, path) }
-            ?: folders.firstOrNull { RemotePath.within(it, path) }
+    fun discoverLocations(windows: Boolean, codexHome: String?): List<String> = sftp {
+        val drives = if (windows) try { ls("/").map { it.filename } }
+            catch (_: SftpException) { emptyList() } else emptyList()
+        standardLocations(windows, home, codexHome, drives)
+    }
 
-    fun list(path: String, folders: Collection<String> = emptyList()): List<Entry> = sftp {
+    fun list(path: String, folders: Collection<String>): List<Entry> = sftp {
         val folder = RemotePath.absolute(path)
-        val root = requireNotNull(readRoot(folder, folders)) { "Outside the approved media directory" }
+        val root = requireNotNull(RemotePath.readRoot(folder, folders)) { "Outside the readable folders" }
         val actual = realpath(folder)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val files = mutableListOf<Entry>()
         ls(actual) { e ->
-            if (e.filename !in setOf(".", "..") && !e.attrs.isLink && (e.attrs.isDir || e.attrs.isReg)) {
+            if (e.filename !in setOf(".", "..") && e.filename.none { it == '/' || it == '\\' } &&
+                !e.attrs.isLink && (e.attrs.isDir || e.attrs.isReg)) {
                 files += Entry("${folder.trimEnd('/')}/${e.filename}", e.attrs.isDir, e.attrs.size)
             }
             if (files.size < 5000) ChannelSftp.LsEntrySelector.CONTINUE else ChannelSftp.LsEntrySelector.BREAK
@@ -215,7 +247,7 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
 
     fun preview(path: String, video: Boolean, folders: Collection<String>, checkActive: () -> Unit): MediaPreview = sftp {
         val selected = RemotePath.absolute(path)
-        val root = requireNotNull(readRoot(selected, folders))
+        val root = requireNotNull(RemotePath.readRoot(selected, folders))
         val actual = realpath(selected)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val attrs = lstat(actual)
@@ -226,9 +258,9 @@ class Remote(val host: Host, private val configure: (JSch) -> Unit) : Closeable 
     }
 
     fun fetch(path: String, vault: Vault, maxSize: Long = vault.budget,
-              folders: Collection<String> = emptyList(), progress: (Long) -> Unit = {}): Asset = sftp {
+              folders: Collection<String>, progress: (Long) -> Unit = {}): Asset = sftp {
         val selected = RemotePath.absolute(path)
-        val root = requireNotNull(readRoot(selected, folders)) { "Outside the approved media directory" }
+        val root = requireNotNull(RemotePath.readRoot(selected, folders)) { "Outside the readable folders" }
         val actual = realpath(selected)
         require(RemotePath.within(realpath(root), actual)) { "Link leaves the approved directory" }
         val attrs = lstat(actual)

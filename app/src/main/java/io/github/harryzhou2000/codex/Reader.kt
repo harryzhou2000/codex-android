@@ -159,7 +159,7 @@ class HistoryParser(private val vault: Vault) {
         else -> null
     }
 
-    fun parse(item: Json, turn: String): Message? {
+    fun parse(item: Json, turn: String, entry: Json? = null): Message? {
         val id = item.str("id")
         if (id.isBlank()) return null
         val kind = item.str("type")
@@ -167,7 +167,7 @@ class HistoryParser(private val vault: Vault) {
             Message(id, role, listOf(Part(text)), turn, links = links)
         return when (kind) {
             "userMessage" -> Message(id, "user", item.entries("content").mapNotNull(::content), turn, item.str("clientId"))
-            "agentMessage", "plan" -> msg("assistant", item.str("text"))
+            "agentMessage", "plan" -> msg("assistant", item.str("text")).copy(timeMs = item.itemTime(entry))
             "commandExecution" -> msg("command", item.str("command").lineSequence().first().take(120)).copy(
                 delivery = item.str("status"), detail = listOf(item.str("cwd"), item.str("command"),
                     item.str("aggregatedOutput"), item.opt("exitCode")?.let { "Exit $it" })
@@ -182,9 +182,7 @@ class HistoryParser(private val vault: Vault) {
             }
             "imageView" -> Message(id, "image", listOfNotNull(content(item)), turn, detail = item.str("path"))
             "webSearch" -> msg("search", item.str("query")).copy(detail = item.toString(2))
-            "reasoning" -> item.optJSONArray("summary")?.strings()?.takeIf { it.isNotEmpty() }?.let {
-                msg("summary", "Reasoning summary").copy(detail = it.joinToString("\n"))
-            }
+            "reasoning" -> null // Summary text belongs only to the live activity line.
             "collabAgentToolCall" -> msg("agents", item.str("tool"), item.optJSONArray("receiverThreadIds")?.strings().orEmpty())
             "subAgentActivity" -> msg("agents", item.str("kind"), listOf(item.str("agentThreadId")))
             "contextCompaction" -> msg("status", "Context compacted")

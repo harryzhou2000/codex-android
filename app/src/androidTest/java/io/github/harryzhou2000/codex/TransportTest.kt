@@ -44,7 +44,8 @@ class TransportTest {
     @Test fun gallery() {
         assumeTrue(args.containsKey("galleryRoot"))
         val root = args.getString("galleryRoot")!!
-        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", args.getString("pin")!!, root)
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", args.getString("pin")!!,
+            ReadLocations(listOf(root)))
         val keys = Keys(context)
         val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "gallery").toFile()
         try {
@@ -61,7 +62,9 @@ class TransportTest {
                             app.session = session
                             session.link("$dir/index.html", "")
                         }
-                        withTimeout(100_000) {
+                        // A loaded emulator can take more than a second per SSH
+                        // channel. Bound each resource wait as well as the run.
+                        withTimeout(300_000) {
                             while (session.app.viewer == null) {
                                 check(session.app.notice.isBlank()) { session.app.notice }
                                 delay(100)
@@ -73,8 +76,11 @@ class TransportTest {
                             for (key in page.resources) {
                                 val path = session.resolve(page.refs.getValue(key), dir)
                                 val manifest = "manifest/${report.digest}/$dir/$path"
-                                while (vault.lookup(manifest) == null) delay(100)
-                                total += vault.lookup(manifest)!!.size
+                                val asset = withTimeout(25_000) {
+                                    while (vault.lookup(manifest) == null) delay(100)
+                                    checkNotNull(vault.lookup(manifest))
+                                }
+                                total += asset.size
                             }
                             assertTrue(total > (24L shl 20))
                             assertNull(ReportResources(session, session.app.viewer!!).read("../../../outside.png"))
@@ -94,7 +100,7 @@ class TransportTest {
         val automatic = args.getString("autoUpload") == "1"
         val root = args.getString("mediaRoot") ?: "/files"
         val folder = if (automatic) root.substringBeforeLast('/') + "/isolated/$UPLOAD_FOLDER" else root
-        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, folder,
+        val host = Host(id, "127.0.0.1", args.getString("sshPort")!!.toInt(), "test", pin!!, ReadLocations(listOf(folder)),
             if (automatic) "" else folder)
         val keys = Keys(context)
         fun remote(h: Host) = Remote(h) { keys.attach(it, h, byteArrayOf()) }
@@ -112,14 +118,22 @@ class TransportTest {
                     assertEquals(folder, RemotePath.absolute(ssh.uploadDirectory))
                     val path = ssh.upload(doc, vault) {}
                     assertEquals(path, ssh.upload(doc, vault) {})
-                    assertEquals(doc.digest, ssh.fetch(path, vault).digest)
-                    assertNull(ssh.readRoot("/other/secret.png"))
-                    assertNull(ssh.readRoot("${folder}2/sibling.png"))
-                    val extra = setOf("/other/images")
-                    assertEquals("/other/images", ssh.readRoot("/other/images/a.png", extra))
-                    assertNull(ssh.readRoot("/other/secret.png", extra))
-                    assertNull(ssh.readRoot("/other/images2/a.png", extra))
-                    assertTrue(ssh.list(folder).any { RemotePath.native(it.path) == path })
+                    val allowed = host.readable.configured
+                    assertEquals(doc.digest, ssh.fetch(path, vault, folders = allowed).digest)
+                    assertNull(RemotePath.readRoot("/other/secret.png", allowed))
+                    assertNull(RemotePath.readRoot("${folder}2/sibling.png", allowed))
+                    val extra = allowed + "/other/images"
+                    assertEquals("/other/images", RemotePath.readRoot("/other/images/a.png", extra))
+                    assertNull(RemotePath.readRoot("/other/secret.png", extra))
+                    assertNull(RemotePath.readRoot("/other/images2/a.png", extra))
+                    assertTrue(ssh.list(folder, allowed).any { RemotePath.native(it.path) == path })
+                    assertTrue(runCatching { ssh.list(folder, listOf("/other")) }.isFailure)
+                    val windows = server.str("platformOs") == "windows"
+                    val roots = ssh.discoverLocations(windows, server.str("codexHome"))
+                    if (windows) assertTrue(roots.any(RemotePath::isDrive)) else {
+                        assertTrue("/" in roots)
+                        assertTrue(ssh.list("/", roots).any { it.path == "/files" })
+                    }
                     val target = LocalUrl.parse("http://127.0.0.1:${args.getString("echoPort")}/path")
                     val port = ssh.forward(target)
                     Socket("127.0.0.1", port).use {
@@ -252,8 +266,8 @@ class TransportTest {
                 session.load()
                 session.enterId(thread)
             }
-            suspend fun waitFor(condition: () -> Boolean) {
-                withTimeout(15000) {
+            suspend fun waitFor(timeout: Long = 15_000, condition: () -> Boolean) {
+                withTimeout(timeout) {
                     while (!condition()) {
                         check(session.app.notice.isBlank()) { session.app.notice }
                         delay(100)
@@ -296,7 +310,7 @@ class TransportTest {
             waitFor { chat.joined && chat.models.isNotEmpty() && !chat.loading && chat.instantInterrupt != null }
             assertFalse(chat.canSteerWithoutJoin)
             scenario.onActivity {
-                session.browse(ssh.host.root)
+                session.browse(ssh.host.readable.configured.single())
                 chat.draft = "Android **message**"
                 chat.submit("Send")
             }
@@ -361,15 +375,27 @@ class TransportTest {
                     sent.forEach(vault::hold)
                     chat.files = sent
                     chat.draft = caption
-                    chat.submit("Send")
                 }
-                waitFor { !chat.sending && chat.files.isEmpty() && chat.active.isBlank() }
+                // Exercise the actual composer. One press must be enough to upload.
+                val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+                fun clickSend(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+                    if (node.contentDescription?.toString() == "Send message") {
+                        val button = generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
+                        return button?.isEnabled == true &&
+                            button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                    }
+                    return (0 until node.childCount).any { node.getChild(it)?.let(::clickSend) == true }
+                }
+                waitFor {
+                    automation.rootInActiveWindow?.let(::clickSend) == true
+                }
+                waitFor(120_000) { !chat.sending && chat.files.isEmpty() && chat.active.isBlank() }
                 val connection = checkNotNull(session.remote)
-                val dir = "${ssh.host.root}/${sent.documentFolder()}"
-                assertEquals(sent.size, connection.list(dir).size)
+                val dir = "${session.locations.single()}/${sent.documentFolder()}"
+                assertEquals(sent.size, connection.list(dir, session.locations).size)
                 for (file in sent) {
                     val path = "$dir/${file.name}"
-                    assertEquals(file.digest, connection.fetch(path, vault).digest)
+                    assertEquals(file.digest, connection.fetch(path, vault, folders = session.locations).digest)
                 }
                 val messages = connection.wire.call("thread/items/list",
                     obj("threadId" to thread, "limit" to 15, "sortDirection" to "desc", "deferImages" to true))

@@ -51,6 +51,12 @@ class SteeringTest {
             "/c:/users/user name/.codex/", true).ready)
         assertEquals(SteerStatus.Missing, parseDoctor(SteerReply(127, ""), home, false).status)
         assertEquals(SteerStatus.Error, parseDoctor(SteerReply(0, "login banner"), home, false).status)
+        val inaccessible = SteerReply(2, obj("ok" to false, "error" to "[WinError 448] private path").toString())
+        val check = parseDoctor(inaccessible, home, true)
+        assertEquals(SteerStatus.ManagedPath, check.status)
+        assertFalse(check.ready)
+        assertFalse(check.help.contains("private path"))
+        assertEquals(SteerStatus.Error, parseDoctor(inaccessible, home, false).status)
     }
 
     @Test fun commandsUseStdinAndRejectShellInput() {

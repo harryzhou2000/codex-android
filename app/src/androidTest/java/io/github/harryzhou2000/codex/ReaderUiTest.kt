@@ -264,7 +264,8 @@ class ReaderUiTest {
                 active = "work"
                 messages = listOf(
                     Message("question", "user", listOf(Part("Can I play a saved clip offline?")), "work"),
-                    Message("reply", "assistant", listOf(Part("Yes. Open a clip and tap the **heart** to keep it offline.")), "work"),
+                    Message("reply", "assistant", listOf(Part("Yes. Open a clip and tap the **heart** to keep it offline.")),
+                        "work", timeMs = System.currentTimeMillis()),
                     Message("cmd", "command", listOf(Part("./gradlew test")), "work", delivery = "completed", detail = "BUILD SUCCESSFUL"),
                     Message("edit", "changes", emptyList(), "work", delivery = "completed",
                         links = listOf("/studio/Player.kt"), detail = "- player.stream(url)\n+ player.open(cached)"),
@@ -476,6 +477,15 @@ class ReaderUiTest {
         fill("Host or IP", "127.0.0.1")
         fill("Port", "1")
         fill("Username", "test")
+        ui.onNodeWithText("Folders and Codex executable").performScrollTo().performClick()
+        fill("Readable folder", "d:\\Media")
+        ui.onNodeWithText("Add").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        fill("Readable folder", "D:/media/")
+        ui.onNodeWithText("Add").assertIsNotEnabled()
+        fill("Readable folder", "E:")
+        ui.onNodeWithText("Add").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        ui.onNodeWithContentDescription("Remove D:\\Media").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        fill("Readable folder", "C:/Work/Photos")
         ui.waitUntil(8000) { app.deviceKey.isNotBlank() }
         val key = app.deviceKey
         ui.onNodeWithText("Save and connect").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
@@ -485,6 +495,8 @@ class ReaderUiTest {
         try {
             assertEquals("", host.fingerprint)
             assertEquals(1, host.port)
+            assertEquals(listOf("/E:/", "/C:/Work/Photos"), host.readable.configured)
+            assertTrue(host.readable.defaults)
             val reopened = ui.runOnIdle { Workspace(ui.activity.application) }
             assertEquals(host, reopened.hosts.single { it.id == host.id })
             assertEquals(key, reopened.keys.publicLine())
@@ -663,6 +675,41 @@ class ReaderUiTest {
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("plot.png").fetchSemanticsNodes().isEmpty() }
     }
 
+    @Test fun compactComposerPreviewsBeforeSending() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("fixtures") == "1")
+        val chat = start()
+        val files = listOf("coast.jpg", "landscape.jpg", "notes.txt").map { name ->
+            ui.activity.cacheDir.resolve(name).inputStream().use { chat.state.vault.ingest(it, name) }
+        }
+        val field = ui.onNode(hasSetTextAction())
+        try {
+            ui.runOnIdle {
+                files.forEach(chat.state.vault::hold)
+                chat.files = files
+                chat.draft = "Compare these photos.\nFocus on the horizon.\nWhich one is clearer?"
+            }
+            waitFor(hasContentDescription("Preview coast.jpg"))
+            waitFor(hasContentDescription("Preview landscape.jpg"))
+            ui.onNodeWithContentDescription("Preview coast.jpg").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Remove notes.txt").assertIsDisplayed()
+            snapshot("composer")
+            val height = field.fetchSemanticsNode().size.height
+            ui.runOnIdle { chat.draft += "\nFour\nFive\nSix\nSeven" }
+            assertEquals(height, field.fetchSemanticsNode().size.height)
+            ui.onNodeWithContentDescription("Preview coast.jpg").performClick()
+            waitFor(hasContentDescription("Close viewer"))
+            ui.onNodeWithContentDescription("Close viewer").performClick()
+            ui.onNodeWithContentDescription("Remove coast.jpg").performClick()
+            ui.onNodeWithContentDescription("Preview coast.jpg").assertDoesNotExist()
+            assertEquals(files.drop(1), chat.files)
+        } finally {
+            ui.runOnIdle {
+                while (chat.files.isNotEmpty()) chat.removeFile(0)
+                chat.draft = ""
+            }
+        }
+    }
+
     @Test fun sentImageIsInline() {
         val chat = start()
         val bytes = ByteArrayOutputStream()
@@ -673,13 +720,40 @@ class ReaderUiTest {
             chat.messages = emptyList()
             chat.files = listOf(asset)
         }
+        waitFor(hasContentDescription("Preview sent.png"))
         ui.onNodeWithContentDescription("Send message").performClick()
         waitFor(hasContentDescription("sent.png"))
+        ui.onNodeWithContentDescription("Preview sent.png").assertDoesNotExist()
         ui.onNodeWithContentDescription("sent.png").assertIsDisplayed()
         ui.onNodeWithContentDescription("Download file").assertDoesNotExist()
         ui.onNodeWithContentDescription("sent.png").performClick()
         waitFor(hasContentDescription("Close viewer"))
         ui.onNodeWithText("Download").assertIsDisplayed()
+    }
+
+    @Test fun thinkingIsLiveOnlyAndRepliesHaveTimes() {
+        val chat = start()
+        val time = System.currentTimeMillis()
+        val reasoning = obj("type" to "reasoning", "id" to "r")
+        val reply = obj("type" to "agentMessage", "id" to "answer", "text" to "Finished the check.")
+        fun emit(method: String, data: Json) = ui.runOnIdle {
+            runBlocking { chat.event(method, data.put("turnId", "work")) }
+        }
+        ui.runOnIdle { chat.messages = emptyList(); chat.active = "work" }
+        emit("item/started", obj("item" to reasoning))
+        emit("item/reasoning/summaryTextDelta", obj("itemId" to "r", "delta" to "**Checking "))
+        emit("item/reasoning/summaryTextDelta", obj("itemId" to "r", "delta" to "previews**"))
+        ui.onNodeWithText("Checking previews").assertIsDisplayed()
+        emit("item/completed", obj("item" to reasoning.put("summary", JSONArray(listOf("Checking previews")))))
+        emit("item/started", obj("item" to reply, "startedAtMs" to time - 1000))
+        emit("item/agentMessage/delta", obj("itemId" to "answer", "delta" to " More"))
+        assertEquals(time - 1000, chat.messages.single().timeMs)
+        emit("item/completed", obj("item" to reply, "completedAtMs" to time))
+        ui.runOnIdle { chat.active = "" }
+        assertEquals(time, chat.messages.single().timeMs)
+        ui.onNodeWithText("Reasoning summary").assertDoesNotExist()
+        ui.onNodeWithText("Checking previews").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Message time ", substring = true).assertIsDisplayed()
     }
 
     @Test fun foldedActionsKeepTheirDetails() {

@@ -67,7 +67,18 @@ import kotlinx.coroutines.withContext
                     Sub(state.remote?.uploadDirectory?.takeIf { it.isNotBlank() }
                         ?: state.host.upload.ifBlank { "Remote Codex home / $UPLOAD_FOLDER" })
                     Text("Readable folders", fontWeight = FontWeight.Medium)
-                    Sub(state.host.root.ifBlank { "Current project, session, uploads and generated images" })
+                    state.locations.filterNot { it in state.extraFolders }.forEach { Sub(RemotePath.native(it)) }
+                    var editing by remember { mutableStateOf(false) }
+                    OutlinedButton({ editing = true }) { Text("Edit readable folders") }
+                    if (editing) Panel("Readable folders", { editing = false }) {
+                        val editor = remember(state.host) { LocationEditor(state.host.readable) }
+                        LocationFields(editor)
+                        Button({
+                            state.setLocations(editor.settings())
+                            editing = false
+                        }, enabled = editor.error == null) { Text("Save folders") }
+                    }
+                    if (state.extraFolders.isNotEmpty()) Sub("Additional access for this account")
                     state.extraFolders.forEach { folder ->
                         Line {
                             Sub(RemotePath.native(folder), Modifier.weight(1f))

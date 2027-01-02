@@ -16,7 +16,8 @@ internal fun validSteerTarget(id: String) = threadId.matches(id)
 internal enum class SteerStatus(val label: String) {
     Unchecked("Not checked"), Ready("All five hooks trusted"), Missing("codex-steer not found"),
     Setup("Hooks need setup"), Disabled("Hooks disabled"), Trust("Trust required"),
-    WrongHome("Different Codex home"), Error("Couldn’t verify hooks")
+    WrongHome("Different Codex home"), ManagedPath("SSH can’t access the managed Codex executable"),
+    Error("Couldn’t verify hooks")
 }
 
 internal data class SteerCheck(
@@ -30,6 +31,7 @@ internal data class SteerCheck(
         SteerStatus.Disabled, SteerStatus.Trust ->
             "Enable and trust codex-steer in Desktop Settings → Hooks or CLI /hooks. Reopen the remote session and check again."
         SteerStatus.WrongHome -> "Use the same CODEX_HOME for the SSH login and the app-server daemon."
+        SteerStatus.ManagedPath -> "Update codex-steer to 0.2.2 or later and make Codex available on the SSH user’s PATH. Then check again."
         SteerStatus.Error -> "Run codex-steer doctor --json as this SSH user and check the Codex executable and hook settings."
         SteerStatus.Unchecked -> "Connect to verify the remote CLI and hook trust."
     }
@@ -39,6 +41,7 @@ internal data class SteerReply(val exit: Int, val output: String)
 
 internal fun parseDoctor(reply: SteerReply, home: String, windows: Boolean): SteerCheck {
     if (reply.exit == 127) return SteerCheck(SteerStatus.Missing)
+    if (windows && reply.exit != 0 && "[WinError 448]" in reply.output) return SteerCheck(SteerStatus.ManagedPath)
     val failed = SteerCheck(SteerStatus.Error)
     if (reply.exit != 0 && reply.exit != 3) return failed
     val result = runCatching { Json(reply.output) }.getOrNull() ?: return failed

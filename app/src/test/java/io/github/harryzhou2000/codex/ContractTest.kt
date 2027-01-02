@@ -190,10 +190,67 @@ class ContractTest {
         assertEquals("C:\\Work\\图.png", RemotePath.native(RemotePath.join("C:\\Work","图.png")))
         assertEquals("/work/dir/file", RemotePath.join("/work/dir","./file"))
         assertFalse(RemotePath.within("/work","/work2/x"))
-        assertFalse(RemotePath.within("/","/sensitive"))
+        assertTrue(RemotePath.within("/", "/home/user"))
+        assertFalse(RemotePath.within("/", "/D:/media"))
+        assertFalse(RemotePath.within("/", "relative"))
+        assertEquals("/file", RemotePath.join("/", "file"))
+        val doc = Asset("hash", "info.html", "text/html", 0)
+        assertEquals("/", Opened(doc, "/info.html", link = null).directory)
+        assertEquals("", Opened(doc, "", link = null).directory)
+        assertEquals("/D:/pic.png", RemotePath.resolveLink(Opened(doc, "/D:/info.html", link = null).directory, "pic.png"))
         listOf("/work/../file", "\\\\server\\share", "/a:b", "/root/*").forEach { ref ->
             assertTrue(runCatching { RemotePath.absolute(ref) }.isFailure)
         }
+    }
+
+    @Test fun driveRootsAndClipboardPathsAreCanonicalAndBounded() {
+        for (input in listOf("d:", "d:\\", "/d:", "D:////", " \"d:\\\" ", "\\\\?\\d:\\"))
+            assertEquals(input, "/D:/", RemotePath.location(input))
+        assertEquals("/D:/Work dir/图", RemotePath.location("""  "d:\Work dir\\图//" """))
+        assertEquals("/D:/Work dir/图", RemotePath.location("""\\?\D:/Work dir\图"""))
+        assertTrue(RemotePath.within("/D:/media", "/d:/MEDIA/sub/a.png"))
+        assertFalse(RemotePath.within("/D:/media", "/D:/MEDIAb/a.png"))
+        assertFalse(RemotePath.within("/srv/MEDIA", "/srv/media/sub"))
+        assertEquals("/", RemotePath.parent("/"))
+        assertEquals("/", RemotePath.parent("/home"))
+        assertEquals("/C:/", RemotePath.parent("/c:/"))
+        assertEquals("/C:/", RemotePath.parent("/C:/Users"))
+        assertEquals("/D:/Work", RemotePath.parent("D:\\Work\\project"))
+        for (input in listOf("D:relative", "D:/../bad", """\\server\share""", "\\\\?\\UNC\\host\\file",
+            "C:/folder/.. /outside", "C:/folder/file:stream", "C:/a/*", "D:/a/?", "C:/a\nb"))
+            assertNull(input, RemotePath.location(input))
+    }
+
+    @Test fun standardLocationsUseSftpHomeAndEveryAdvertisedDrive() {
+        assertEquals(listOf("/home/dev", "/"), standardLocations(false, "/home/dev", "/opt/custom/codex"))
+        assertEquals(listOf("/"), standardLocations(false, "/", null))
+        assertEquals(listOf("/C:/", "/D:/", "/E:/", "/F:/", "/Y:/"),
+            standardLocations(true, "/C:/Users/dev", "D:\\tools\\.codex",
+                listOf("y:", "F:", ".", "..", "files", "/C:", "E:/", "e:", "Z:/child")))
+        assertEquals(listOf("/E:/"), standardLocations(true, null, "E:\\home\\.codex"))
+    }
+
+    @Test fun savedLocationsPreserveLegacyRestrictionsAndScopeGrants() {
+        val host = Host("a", "example", 22, "me", "key")
+        val old = host.json().apply { remove("roots"); remove("includeDefaults") }
+        assertTrue(Host.from(old.put("root", "")).readable.defaults)
+        val prior = Host.from(old.put("root", "d:\\Media"))
+        assertFalse(prior.readable.defaults)
+        assertEquals("folders/d:\\Media", prior.readable.grantKey)
+        assertEquals(listOf("/D:/Media"), prior.readable.configured)
+        val updated = prior.copy(readable = ReadLocations(listOf("D:\\Media", "d:/media/", "E:", "/files")))
+        assertEquals(updated, Host.from(updated.json()))
+        val folders = updated.readable.configured
+        assertEquals(listOf("/D:/Media", "/E:/", "/files"), folders)
+        assertEquals("/E:/", RemotePath.readRoot("/E:/example", folders))
+        assertEquals("/D:/Media", RemotePath.readRoot("/D:/media/example", folders))
+        assertNull(RemotePath.readRoot("/D:/media2/example", folders))
+        val vault = Vault(temp.root)
+        vault.saveFolders(updated, setOf("/extra"))
+        assertEquals(setOf("/extra"), vault.folders(Host.from(updated.json())))
+        assertTrue(vault.folders(prior).isEmpty())
+        assertTrue(vault.folders(updated.copy(readable = updated.readable.copy(defaults = true))).isEmpty())
+        assertFalse(Host.from(old.put("root", "invalid")).readable.defaults)
     }
 
     @Test fun folderAccessRequiresAnAbsoluteSubdirectory() {
@@ -214,7 +271,7 @@ class ContractTest {
             projects.defaultFolders(row, host, "/home/me/.codex"))
         assertEquals(setOf("/work/app", "/work/app/src", "/custom/.android-uploads", "/custom/generated_images"),
             projects.defaultFolders(row, host.copy(upload = ""), "/custom"))
-        val restricted = host.copy(root = "/only")
+        val restricted = host.copy(readable = ReadLocations(listOf("/only")))
         assertTrue(projects.defaultFolders(row, restricted, null).isEmpty())
         Vault(temp.root).saveFolders(host, setOf("/media", "/", "/work/../secret"))
         val reopened = Vault(temp.root)
@@ -237,6 +294,27 @@ class ContractTest {
         assertEquals("/srv/app/android", root("/srv/app/android/src", "one", "/srv/app/android"))
         assertNull(root("/srv2/app"))
         assertNull(root("/srv/../secret"))
+    }
+
+    @Test fun timestampsSurviveStreamingAndCacheWithoutPersistingReasoning() {
+        val vault = Vault(temp.root)
+        val parser = HistoryParser(vault)
+        val turn = "01a2936a-6c9f-7c40-8a57-68f62669eb4d"
+        val item = obj("type" to "agentMessage", "id" to "reply", "text" to "Answer")
+        val start = 1800000000000L
+        val message = parser.parse(item, turn, obj("startedAtMs" to start, "completedAtMs" to start + 4000))!!
+        assertEquals(start + 4000, message.timeMs)
+        assertEquals(start, parser.parse(item.put("startedAtMs", start), turn)!!.timeMs)
+        assertEquals(message.timeMs, listOf(message).merge(message.copy(timeMs = null)).single().timeMs)
+        assertEquals(0x01a2936a6c9fL, message.approximateTime())
+        assertNull(message.copy(turn = "legacy").approximateTime())
+        assertNull(parser.parse(obj("type" to "reasoning", "id" to "r", "summary" to JSONArray(listOf("Checking"))), turn))
+        val legacy = Message("r", "summary", listOf(Part("Reasoning summary")), turn, detail = "Checking")
+        vault.save("history/test", JSONArray(listOf(legacy.json(), message.json())).toString())
+        assertEquals(listOf(message), vault.history("test"))
+        vault.persist("test", listOf(legacy, message))
+        assertFalse(vault.read("history/test")!!.contains("Checking"))
+        assertEquals(listOf(message), vault.history("test"))
     }
 
     @Test fun actionGroupsAreLazyAndRespectTurnAndMessageBoundaries() {

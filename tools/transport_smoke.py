@@ -38,14 +38,15 @@ assert args.serial.startswith("emulator-")
 app = "io.github.harryzhou2000.codex"
 
 
-def adb(*cmd):
-    return subprocess.check_output(["adb", "-s", args.serial, *cmd], encoding="utf-8", timeout=120)
+def adb(*cmd, timeout=120):
+    return subprocess.check_output(["adb", "-s", args.serial, *cmd], encoding="utf-8", timeout=timeout)
 
 
 def test(method, **kwargs):
     opts = [v for k, item in kwargs.items() for v in ["-e", k, str(item)]]
     out = adb("shell", "am", "instrument", "-w", *opts, "-e", "class",
-              f"{app}.TransportTest#{method}", f"{app}.test/androidx.test.runner.AndroidJUnitRunner")
+              f"{app}.TransportTest#{method}", f"{app}.test/androidx.test.runner.AndroidJUnitRunner",
+              timeout=360 if args.media else 120)
     print(out, flush=True)
     if "OK (1 test)" not in out:
         raise RuntimeError(method)
@@ -82,6 +83,8 @@ def preview(tunnel, pin, clip):
                     nodes.sort(key=lambda n: int(re.findall(r"\d+", n.get("bounds"))[1]), reverse=True)
                 for node in nodes:
                     if (node.get("text") == label or node.get("content-desc") == label or
+                            label == "reply timestamp" and node.get("content-desc", "").startswith(
+                                ("Message time ", "Turn started around ")) or
                             label == "Save" and node.get("text", "").lower() == "save" or
                             label == "editor" and node.get("class") == "android.widget.EditText"):
                         if click:
@@ -101,6 +104,18 @@ def preview(tunnel, pin, clip):
         adb("shell", "am", "start", "-W", "-n", f"{app}/.MainActivity")
         find("Test computer")
         find("Owned fixture")
+        if os.name == "nt":
+            find("More options", True)
+            find("Files", True)
+            find("Locations")
+            find("Drive Z", True)
+            find("files", True)
+            find("other.md")
+            find("Parent folder", True)
+            find("files")
+            find("Back", True)
+            find("Locations")
+            find("Exit files", True)
         find("More options", True)
         find("Add remote")
         find("Options", True)
@@ -117,10 +132,7 @@ def preview(tunnel, pin, clip):
         find("Copy link")
         find("Close viewer", True)
         find("Other report", True)
-        find("Read host folder?")
-        find("Cancel", True)
-        find("Other report", True)
-        find("Allow folder", True)
+        # Standard locations include the whole drive, even outside the project.
         find("Source")
         find("Close viewer", True)
         adb("shell", "am", "force-stop", app)
@@ -172,6 +184,7 @@ def preview(tunnel, pin, clip):
         adb("shell", "input", "text", "Hello")
         find("Send message", True)
         find("Fixture reply")
+        find("reply timestamp")
         find("Thread menu", True)
         find("Files", True)
         find("editor", True)
@@ -347,9 +360,21 @@ async def main():
                 prefix = ("/" + Path(root).resolve().as_posix().lstrip("/")).encode()
 
             class Files(asyncssh.SFTPServer):
+                async def scandir(self, path):
+                    if args.preview and os.name == "nt" and path == b"/":
+                        # Model OpenSSH's synthetic Windows drive listing. Both
+                        # aliases lead only to the disposable SFTP chroot.
+                        for drive in (prefix[1:3], b"Z:"):
+                            yield asyncssh.SFTPName(drive, attrs=asyncssh.SFTPAttrs(permissions=0o40700))
+                        return
+                    async for entry in super().scandir(path):
+                        yield entry
+
                 def map_path(self, path):
                     if prefix and (path == prefix or path.startswith(prefix + b"/")):
                         path = path[len(prefix):] or b"/"
+                    elif args.preview and os.name == "nt" and path[:3] in (prefix[:3], b"/Z:"):
+                        path = path[3:] or b"/"
                     return super().map_path(path)
 
                 def reverse_map_path(self, path):

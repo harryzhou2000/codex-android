@@ -45,20 +45,40 @@ fun String.digest() = MessageDigest.getInstance("SHA-256").digest(toByteArray())
 fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
 
+data class ReadLocations(val paths: List<String> = emptyList(), val defaults: Boolean = paths.isEmpty()) {
+    val configured = paths.mapNotNull(RemotePath::location).distinctBy(RemotePath::key)
+
+    // Preserve account-specific grants for unchanged single-folder profiles.
+    val grantKey get() = when {
+        defaults && paths.isEmpty() -> "folders/"
+        !defaults && paths.size == 1 -> "folders/${paths.single()}"
+        else -> "locations/$defaults/${JSONArray(paths)}"
+    }
+
+    companion object {
+        fun from(o: Json): ReadLocations {
+            val legacy = o.str("root")
+            val paths = o.optJSONArray("roots")?.strings() ?: listOf(legacy).filter(String::isNotBlank)
+            return ReadLocations(paths, o.optBoolean("includeDefaults", paths.isEmpty()))
+        }
+    }
+}
+
 data class Host(
     val id: String, val address: String, val port: Int, val user: String,
-    val fingerprint: String, val root: String = "", val upload: String = "",
+    val fingerprint: String, val readable: ReadLocations = ReadLocations(), val upload: String = "",
     val launcher: String = "codex", val imported: Boolean = false, val nickname: String = "",
     val legacyDeviceKey: Boolean = false
 ) {
     val title get() = nickname.ifBlank { address }
     val display get() = "$user@$address"
     fun json() = obj("id" to id, "address" to address, "port" to port, "user" to user,
-        "pin" to fingerprint, "root" to root, "upload" to upload, "launcher" to launcher, "imported" to imported,
+        "pin" to fingerprint, "roots" to JSONArray(readable.paths), "includeDefaults" to readable.defaults,
+        "upload" to upload, "launcher" to launcher, "imported" to imported,
         "nickname" to nickname, "legacyDeviceKey" to legacyDeviceKey)
     companion object {
         fun from(o: Json) = Host(o.getString("id"), o.getString("address"), o.getInt("port"),
-            o.getString("user"), o.str("pin"), o.str("root"), o.str("upload"),
+            o.getString("user"), o.str("pin"), ReadLocations.from(o), o.str("upload"),
             o.str("launcher", "codex"), o.optBoolean("imported"), o.str("nickname"),
             o.optBoolean("legacyDeviceKey", !o.optBoolean("imported")))
     }
@@ -138,7 +158,9 @@ data class Project(val id: String, val name: String, val roots: List<String>) {
 /** Resolve server assignments first. Display names never become identity keys. */
 class Projects(val all: List<Project> = emptyList()) {
     private fun normalized(path: String): String {
-        val unix = path.replace('\\', '/').removePrefix("//?/").trimEnd('/')
+        val unix = path.replace('\\', '/').removePrefix("//?/").trimEnd('/').let {
+            if (it.getOrNull(2) == ':') it.removePrefix("/") else it
+        }
         return if (unix.getOrNull(1) == ':' || unix.startsWith("//")) unix.lowercase() else unix
     }
     private val byId = all.associateBy { it.id }
@@ -170,10 +192,10 @@ class Projects(val all: List<Project> = emptyList()) {
         }
     }
 
-    // Only the open project and working directory are implicit. A configured
-    // readable directory overrides these defaults, even when it is invalid.
+    // Keep project assets available while SFTP is still discovering drives.
+    // Restricted profiles never inherit these locations.
     fun defaultFolders(row: ThreadRow?, host: Host, home: String?): Set<String> = buildSet {
-        if (host.root.isNotBlank()) return@buildSet
+        if (!host.readable.defaults) return@buildSet
         RemotePath.grantable(host.upload)?.let(::add)
         if (row == null) return@buildSet
         fileRoot(row)?.let(::add)
@@ -262,18 +284,30 @@ val Part.isPhoto get() = type == "image" || asset?.mime?.startsWith("image/") ==
 data class Message(
     val id: String, val role: String, val parts: List<Part>, val turn: String = "",
     val client: String = "", val delivery: String = "", val links: List<String> = emptyList(),
-    val detail: String = "", val deferred: Boolean = false
+    val detail: String = "", val deferred: Boolean = false, val timeMs: Long? = null
 ) {
     val text get() = parts.joinToString("\n") { it.text }.trim()
     fun json() = obj("id" to id, "role" to role, "parts" to JSONArray(parts.map(Part::json)),
         "turn" to turn, "client" to client, "delivery" to delivery, "links" to JSONArray(links),
-        "detail" to detail, "deferred" to deferred)
+        "detail" to detail, "deferred" to deferred, "timeMs" to timeMs)
     companion object {
         fun from(o: Json) = Message(o.getString("id"), o.str("role"), o.entries("parts").map(Part::from),
             o.str("turn"), o.str("client"), o.str("delivery"), o.optJSONArray("links")?.strings().orEmpty(),
-            o.str("detail"), o.optBoolean("deferred"))
+            o.str("detail"), o.optBoolean("deferred"), o.optLong("timeMs").validTime())
     }
 }
+
+private fun Long.validTime() = takeIf { it in 1L..253402300799999L }
+
+internal fun Json.itemTime(entry: Json?): Long? =
+    entry?.optLong("completedAtMs")?.validTime() ?: optLong("completedAtMs").validTime()
+        ?: entry?.optLong("startedAtMs")?.validTime() ?: optLong("startedAtMs").validTime()
+
+// Codex-generated turn IDs are UUIDv7. Only use their creation time as a
+// visibly approximate fallback for old records without an item timestamp.
+private val turnUuid = Regex("(?i)[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+internal fun Message.approximateTime(): Long? = turn.takeIf(turnUuid::matches)
+    ?.take(13)?.replace("-", "")?.toLongOrNull(16)?.validTime()
 
 val Message.timelineKey get() = if (client.isNotEmpty()) "client/$client" else "$turn/$id"
 val Message.isAction get() = role != "user" && role != "assistant"
@@ -313,7 +347,7 @@ fun List<Message>.merge(next: Message): List<Message> {
         val local = previous.parts.firstOrNull { it.ref.isNotEmpty() && it.ref == part.ref }?.asset
         if (local == null || part.asset != null) part else part.copy(asset = local)
     }
-    return toMutableList().also { it[index] = next.copy(parts = enriched) }
+    return toMutableList().also { it[index] = next.copy(parts = enriched, timeMs = next.timeMs ?: previous.timeMs) }
 }
 
 data class LocalUrl(val url: URI, val host: String, val port: Int) {

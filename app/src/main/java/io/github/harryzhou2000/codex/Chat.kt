@@ -19,18 +19,27 @@ class Chat(val state: SessionState, initial: ThreadRow) {
     var active by mutableStateOf("")
     private var progressItem = ""
     private var progress by mutableStateOf("")
+    private data class Summary(val turn: String, val id: String, val index: Int, val text: String)
+    private var summary by mutableStateOf<Summary?>(null)
+    private fun summaryOf(data: Json, turn: String): Summary? {
+        if (data.str("type") != "reasoning") return null
+        val parts = data.optJSONArray("summary")?.strings().orEmpty()
+        return Summary(turn, data.str("id"), parts.lastIndex, parts.lastOrNull().orEmpty().takeLast(512))
+    }
     val activity: String? get() {
         if (!state.online && !state.demo || active.isBlank()) return null
         if (row.status == "active · approval") return "Waiting for approval"
         if (row.status == "active · input") return "Waiting for input"
         if (progress.isNotBlank()) return progress
+        summary?.takeIf { it.turn == active }?.let {
+            return it.text.lineSequence().lastOrNull { line -> line.isNotBlank() }
+                ?.trim('*', ' ')?.take(160)?.ifBlank { "Thinking" } ?: "Thinking"
+        }
         val latest = messages.lastOrNull { it.turn == active }
         return when {
             latest?.role == "command" && latest.inProgress -> "Running ${latest.text}"
             latest?.role == "tool" && latest.inProgress -> toolActivity(latest.text).take(160)
             latest != null && latest.inProgress && latest.isAction -> latest.actionTitle().take(160)
-            latest?.role == "summary" -> latest.detail.ifBlank { latest.text }.lineSequence().lastOrNull { it.isNotBlank() }?.trim('*', ' ')
-                ?.take(160) ?: "Thinking"
             else -> "Thinking"
         }
     }
@@ -158,7 +167,11 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         }
         turnVersion++
         val next = turn?.takeIf { it.str("status") == "inProgress" }?.str("id").orEmpty()
-        if (active != next || next.isEmpty()) { progressItem = ""; progress = "" }
+        if (active != next || next.isEmpty()) {
+            progressItem = ""
+            progress = ""
+            if (next.isEmpty() || summary?.turn != next) summary = null
+        }
         active = next
         stoppedTurn = turn?.takeIf { it.str("status") in setOf("interrupted", "failed") }
     }
@@ -233,6 +246,11 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                 if (follow && !turnPages) {
                     val latest = historyPage(false, 1).entries().firstOrNull() ?: return@job
                     val item = latest.getJSONObject("item")
+                    if (summary?.id == item.str("id") && summary?.turn == active && latest.str("turnId") == active &&
+                        item.str("type") == "reasoning") {
+                        summary = summaryOf(item, active)
+                        return@job
+                    }
                     val tail = messages.lastOrNull()
                     if (tail != null && latest.str("turnId") == tail.turn && item.str("id") == tail.id &&
                         item.str("status") == tail.delivery && (!item.has("text") || item.str("text").trim() == tail.text)) return@job
@@ -240,11 +258,19 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                 val page = historyPage(older)
                 val loaded = withContext(Dispatchers.Default) {
                     page.entries().asReversed().mapNotNull {
-                        parser.parse(it.getJSONObject("item"), it.str("turnId"))?.copy(deferred = it.optBoolean("outputDeferred"))
+                        parser.parse(it.getJSONObject("item"), it.str("turnId"), it)?.copy(deferred = it.optBoolean("outputDeferred"))
                     }
                 }
                 if (follow && (joined || sending || state.chat !== this@Chat)) return@job
+                // Another writer may own the stream. Only its newest item can
+                // describe current work. Paging backwards never changes it.
+                if (!older && progressItem.isEmpty()) {
+                    summary = page.entries().firstOrNull()?.takeIf {
+                        it.str("turnId") == active || (active.isBlank() && row.active)
+                    }?.let { summaryOf(it.getJSONObject("item"), it.str("turnId")) }
+                }
                 val before = messages
+                if (follow && loaded.isEmpty() && before.isNotEmpty()) return@job
                 // A different server owns the event stream. Keep paged history and its
                 // cursor when the new page overlaps, otherwise start at the newest page.
                 val overlap = if (follow) before.indexOfFirst { it.timelineKey == loaded.firstOrNull()?.timelineKey } else -1
@@ -270,7 +296,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
         state.job {
             val full = request("thread/items/read", obj("turnId" to message.turn, "itemIds" to JSONArray(listOf(message.id))))
             val entry = full.entries().firstOrNull() ?: return@job
-            parser.parse(entry.getJSONObject("item"), message.turn)?.let { messages = messages.merge(it) }
+            parser.parse(entry.getJSONObject("item"), message.turn, entry)?.let { messages = messages.merge(it) }
             snapshot()
         }
     }
@@ -587,6 +613,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             when (method) {
                 "item/started" -> {
                     progressItem = data?.str("id").orEmpty()
+                    summary = data?.let { summaryOf(it, turn) }
                     progress = when (data?.str("type")) {
                         "commandExecution" -> "Running " + data.str("command").lineSequence().first().take(100)
                         "fileChange" -> "Editing files"
@@ -600,14 +627,24 @@ class Chat(val state: SessionState, initial: ThreadRow) {
                 }
                 "item/mcpToolCall/progress" -> if (item == progressItem)
                     progress = p.str("message").trim().take(140)
-                "item/completed" -> if (data?.str("id") == progressItem) {
+                "item/reasoning/summaryTextDelta" -> if (item.isNotBlank() && (progressItem.isEmpty() || item == progressItem)) {
+                    val index = p.optInt("summaryIndex")
+                    val previous = summary?.takeIf { it.turn == turn && it.id == item && it.index == index }
+                    progressItem = item
+                    summary = Summary(turn, item, index, (previous?.text.orEmpty() + p.str("delta")).takeLast(512))
+                }
+                "item/completed" -> if (data != null && (data.str("id") == progressItem || progressItem.isEmpty())) {
+                    if (data.str("type") == "reasoning") {
+                        val final = summaryOf(data, turn)
+                        if (!final?.text.isNullOrBlank()) summary = final
+                    }
                     progressItem = ""
                     progress = ""
                 }
             }
         }
         when (method) {
-            "thread/closed" -> { joined = false; active = "" }
+            "thread/closed" -> { joined = false; active = ""; summary = null }
             "thread/settings/updated" -> {
                 val updated = p.getJSONObject("threadSettings")
                 if (updated.str("model") != model) usage = null
@@ -634,7 +671,7 @@ class Chat(val state: SessionState, initial: ThreadRow) {
             }
             "item/started", "item/completed" -> {
                 val data = p.getJSONObject("item")
-                withContext(Dispatchers.Default) { parser.parse(data, turn) }?.let {
+                withContext(Dispatchers.Default) { parser.parse(data, turn, p) }?.let {
                     messages = messages.merge(it)
                     if (method == "item/completed") snapshot()
                 }

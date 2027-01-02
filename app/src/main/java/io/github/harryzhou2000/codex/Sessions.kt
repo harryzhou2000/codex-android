@@ -13,6 +13,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
@@ -90,28 +91,36 @@ fun Long.pretty() = when {
 }
 
 @Composable fun Explorer(state: SessionState, project: ThreadRow?, close: () -> Unit) {
-    val allowed = runCatching { RemotePath.absolute(state.host.root) }.getOrNull()?.takeUnless { it == "/" }
+    var selected by rememberSaveable(state.host.id) { mutableStateOf<String?>(null) }
     val candidate = project?.let { state.projects.fileRoot(it) }
-    val root = if (project == null) allowed else
-        allowed?.let { state.projects.fileRoot(project, it) }
-            ?: candidate?.takeIf { state.readable(it) }
-    var current by remember(root) { mutableStateOf(root.orEmpty()) }
+    val root = if (project == null) selected?.takeIf { it in state.locations } else
+        candidate?.takeIf { state.readable(it) }
+            ?: state.locations.firstNotNullOfOrNull { state.projects.fileRoot(project, it) }
+    var current by rememberSaveable(root) { mutableStateOf(root.orEmpty()) }
     fun navigate(path: String) {
         if (root != null && RemotePath.within(root, path)) {
-            current = path
-            if (state.online) state.browse(path)
+            val safe = runCatching { RemotePath.absolute(path) }.getOrElse {
+                state.app.notice = "This folder name isn't supported over SFTP."
+                return
+            }
+            current = safe
+            if (state.online) state.browse(safe)
         }
     }
-    var query by remember(state.folder) { mutableStateOf("") }
+    var query by remember(current) { mutableStateOf("") }
     fun up() {
-        if (current == root || current.isBlank()) close()
-        else navigate(current.substringBeforeLast('/').let { if (it == root?.trimEnd('/')) root else it })
+        when {
+            root == null -> close()
+            current != root -> navigate(RemotePath.parent(current))
+            project == null -> selected = null
+            else -> close()
+        }
     }
     BackHandler { up() }
     LaunchedEffect(root, state.online) { navigate(current) }
     Column(Modifier.fillMaxSize().enterPage()) {
         Line(Modifier.background(colors.surfaceContainer).padding(horizontal = 6.dp, vertical = 6.dp)) {
-            Glyph(Icons.AutoMirrored.Filled.ArrowBack, if (current == root) "Back" else "Parent folder") { up() }
+            Glyph(Icons.AutoMirrored.Filled.ArrowBack, if (root == null || current == root) "Back" else "Parent folder") { up() }
             Column(Modifier.weight(1f)) {
                 Title(project?.let(state::project) ?: "Files")
                 Text(state.host.title, color = colors.onSurfaceVariant, fontSize = 13.sp, lineHeight = 18.sp,
@@ -119,7 +128,40 @@ fun Long.pretty() = when {
             }
             if (root != null && current != root) Glyph(folderIcon, "Go to root folder", state.online) { navigate(root) }
             if (root != null) Glyph(IconSet.Refresh, "Reload directory", state.online) { navigate(current) }
+            else if (project == null && state.host.readable.defaults)
+                Glyph(IconSet.Refresh, "Refresh locations", state.online && !state.discovering) { state.refreshLocations() }
             Glyph(IconSet.Close, "Exit files", onClick = close)
+        }
+        if (project == null && root == null) {
+            if (state.discovering) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(Modifier.fillMaxSize(), overscrollEffect = rememberEdge(),
+                contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { Sub("Locations", Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) }
+                if (!state.online) item { Sub("Reconnect to browse remote files.") }
+                if (state.locations.isEmpty() && !state.discovering) item {
+                    Sub("Add a readable folder in Options → Remote files.")
+                }
+                items(state.locations, key = { it }) { path ->
+                    Surface({ selected = path }, enabled = state.online, shape = RoundedCornerShape(16.dp),
+                        color = colors.surfaceContainer, contentColor = colors.onSurface) {
+                        Line(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                            Icon(folderIcon, null, Modifier.size(23.dp), colors.primary)
+                            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                val name = when {
+                                    RemotePath.isDrive(path) -> "Drive ${path[1]}"
+                                    path == "/" -> "File system"
+                                    path in state.host.readable.configured || path in state.extraFolders -> path.substringAfterLast('/')
+                                    else -> "Home"
+                                }
+                                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Sub(RemotePath.native(path))
+                            }
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+            return
         }
         if (root == null) {
             if (state.online && candidate != null) {
@@ -131,8 +173,7 @@ fun Long.pretty() = when {
             }
             Sub(when {
                 !state.online -> "Reconnect to browse remote files."
-                allowed == null -> "Open Files from a session, or choose a readable folder in the remote settings."
-                else -> "This project is outside the readable folder. Check access to ${project?.cwd} in the remote settings."
+                else -> "Check the project path and readable folders in Options."
             }, Modifier.padding(20.dp))
             return
         }

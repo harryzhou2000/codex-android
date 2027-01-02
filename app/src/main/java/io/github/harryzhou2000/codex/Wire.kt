@@ -81,7 +81,7 @@ class Wire(input: InputStream, output: OutputStream) : Rpc, Closeable {
     suspend fun initialize(experimental: Boolean = true): Json {
         if (!client.connectBlocking(15, TimeUnit.SECONDS)) throw ProxyUnavailable(reason)
         val result = call("initialize", obj(
-            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.9"),
+            "clientInfo" to obj("name" to "codex_android_remote", "version" to "0.1.10"),
             "capabilities" to obj("experimentalApi" to experimental, "requestAttestation" to false)
         ))
         client.send(obj("method" to "initialized").toString())

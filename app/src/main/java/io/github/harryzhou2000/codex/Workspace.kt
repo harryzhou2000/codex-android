@@ -96,7 +96,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         accent = i
         prefs.edit().putInt("accent", i).apply()
     }
-    private fun persist(host: Host) {
+    internal fun persist(host: Host) {
         val previous = hosts.find { it.id == host.id }
         val edit = prefs.edit()
         if (previous == null || previous.address != host.address || previous.port != host.port ||
@@ -248,9 +248,11 @@ data class Opened(val asset: Asset, val origin: String, val revision: Long = 0, 
                   val link: String? = sourceLink(origin, origin), val parent: Opened? = null)
 
 class SessionState(
-    val app: Workspace, val host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
+    val app: Workspace, host: Host, initialRemote: Remote?, val vault: Vault, val os: String,
     initialAccount: RemoteAccount? = null, private val initialHome: String? = null
 ) {
+    var host by mutableStateOf(host)
+        private set
     var remote by mutableStateOf(initialRemote)
         private set
     private val expectedScope = if (initialAccount != null && initialHome != null)
@@ -293,13 +295,56 @@ class SessionState(
     var extraFolders by mutableStateOf(emptySet<String>())
         private set
     private val folderLock = Mutex()
-    private val folders get() = projects.defaultFolders(fileProject ?: chat?.row, host, initialHome) + extraFolders
-    fun readable(path: String) = remote?.readRoot(path, folders) != null
-    // A relative link in a report must not silently expose another project's
-    // cached files. Previously saved manifests remain usable while offline.
+    private val windows = os.equals("windows", ignoreCase = true)
+    private var discovered by mutableStateOf(
+        if (initialRemote == null) emptyList() else standardLocations(windows, null, initialHome))
+    private var discovery: Job? = null
+    var discovering by mutableStateOf(false)
+        private set
+    val locations by derivedStateOf {
+        val settings = this.host.readable
+        (settings.configured + (if (settings.defaults) discovered else emptyList()) + extraFolders)
+            .distinctBy(RemotePath::key)
+    }
+    private val folders by derivedStateOf {
+        locations + projects.defaultFolders(fileProject ?: chat?.row, this.host, initialHome)
+    }
+    fun readable(path: String) = online && RemotePath.readRoot(path, folders) != null
     internal fun canPreview(path: String, dir: String): Boolean = if (online) readable(path) else
-        RemotePath.within(dir, path) || folders.any { RemotePath.within(it, path) } ||
-            RemotePath.grantable(host.root)?.let { RemotePath.within(it, path) } == true
+        RemotePath.within(dir, path) || RemotePath.readRoot(path, folders) != null
+
+    fun refreshLocations() {
+        discovery?.cancel()
+        discovering = false
+        val connection = remote ?: return
+        if (!host.readable.defaults) return
+        discovering = true
+        discovery = job {
+            try {
+                val result = withContext(Dispatchers.IO) { connection.discoverLocations(windows, initialHome) }
+                if (remote === connection) discovered = result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // An unavailable SFTP subsystem must not block chat or the proxy.
+                if (remote === connection) discovered = standardLocations(windows, null, initialHome)
+            } finally {
+                if (isActive) discovering = false
+            }
+        }
+    }
+    fun setLocations(settings: ReadLocations) = job {
+        folderLock.withLock {
+            val updated = host.copy(readable = settings)
+            val saved = withContext(Dispatchers.IO) { vault.folders(updated) }
+            if (app.session !== this@SessionState) return@job
+            app.persist(updated)
+            host = updated
+            extraFolders = saved
+            dismissFolder()
+            refreshLocations()
+        }
+    }
     private suspend fun updateFolders(change: (Set<String>) -> Set<String>) {
         folderLock.withLock {
             val next = change(extraFolders)
@@ -388,6 +433,7 @@ class SessionState(
     }
 
     private fun listen(connection: Remote) {
+        refreshLocations()
         listener = job {
             try {
                 for (event in connection.wire.events) {

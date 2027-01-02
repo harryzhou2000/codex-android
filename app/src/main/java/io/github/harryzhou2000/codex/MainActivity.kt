@@ -291,18 +291,67 @@ fun Context.openUrl(link: String) {
     OutlinedButton({ context.copyValue(app.deviceKey) }, enabled = app.deviceKey.isNotEmpty()) { Text("Copy public key") }
 }
 
+internal class LocationEditor(private val initial: ReadLocations) {
+    var defaults by mutableStateOf(initial.defaults)
+    var paths by mutableStateOf(initial.paths)
+        private set
+    var input by mutableStateOf("")
+    val candidate get() = RemotePath.location(input)
+    val error: String? get() {
+        if (input.isBlank()) return null
+        val path = candidate ?: return "Enter an absolute path, such as D:\\Work or /srv/projects."
+        if (paths.any { RemotePath.location(it)?.let(RemotePath::key) == RemotePath.key(path) })
+            return "This folder is already in the list."
+        return null
+    }
+    fun add() {
+        val path = candidate ?: return
+        if (error == null) {
+            paths = paths + RemotePath.native(path)
+            input = ""
+        }
+    }
+    fun remove(index: Int) { paths = paths.filterIndexed { i, _ -> i != index } }
+    // Saving with a valid last path still in the field should include it.
+    fun settings(): ReadLocations = ReadLocations(paths + listOfNotNull(candidate?.let(RemotePath::native)), defaults)
+}
+
+@Composable internal fun LocationFields(editor: LocationEditor) {
+    Line {
+        Text("Include standard locations", Modifier.weight(1f), fontWeight = FontWeight.Medium)
+        Switch(editor.defaults, { editor.defaults = it })
+    }
+    Sub(if (editor.defaults) "Read all Windows drives, or / and your SSH home on Linux and macOS. Add shortcuts below."
+        else "Only folders listed here and folders you explicitly allow are readable.")
+    editor.paths.forEachIndexed { index, path ->
+        Line(Modifier.clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainer).padding(start = 12.dp)) {
+            val normalized = RemotePath.location(path)
+            Text(normalized?.let(RemotePath::native) ?: path, Modifier.weight(1f), fontSize = 14.sp,
+                color = if (normalized == null) colors.error else colors.onSurface)
+            Glyph(IconSet.Close, "Remove $path") { editor.remove(index) }
+        }
+    }
+    Line {
+        Box(Modifier.weight(1f)) { Field(editor.input, "Readable folder") { editor.input = it } }
+        TextButton(editor::add, enabled = editor.candidate != null && editor.error == null) { Text("Add") }
+    }
+    editor.error?.let { Text(it, color = colors.error, fontSize = 13.sp) }
+}
+
 @Composable fun HostForm(app: Workspace, original: Host, close: () -> Unit) {
     var nickname by remember { mutableStateOf(original.nickname) }
     var address by remember { mutableStateOf(original.address) }
     var user by remember { mutableStateOf(original.user) }
     var port by remember { mutableStateOf(original.port.toString()) }
-    var read by remember { mutableStateOf(original.root) }
+    val read = remember(original) { LocationEditor(original.readable) }
     var upload by remember { mutableStateOf(original.upload) }
     var command by remember { mutableStateOf(original.launcher) }
     var imported by remember { mutableStateOf(original.imported) }
     var secret by remember { mutableStateOf("") }
     var reset by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(read.isNotBlank() || upload.isNotBlank() || command != "codex") }
+    val destination = RemotePath.location(upload)?.let(RemotePath::grantable)
+    val uploadValid = upload.isBlank() || destination != null
+    var advanced by remember { mutableStateOf(!read.defaults || read.paths.isNotEmpty() || upload.isNotBlank() || command != "codex") }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { app.importKey(original.id, it) { imported = true } }
     }
@@ -331,9 +380,11 @@ fun Context.openUrl(link: String) {
         }
         AnimatedVisibility(advanced) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Field(read, "Readable directory on host (optional)") { read = it }
+                LocationFields(read)
+                HorizontalDivider()
                 Field(upload, "Upload folder override (optional)") { upload = it }
-                Sub("Leave both blank to read project files and create $UPLOAD_FOLDER inside the remote Codex home on first upload. Overrides use absolute paths.")
+                if (!uploadValid) Text("Choose an absolute subfolder, or leave blank.", color = colors.error, fontSize = 13.sp)
+                else Sub("When you send a message, attachments go to $UPLOAD_FOLDER in the remote Codex home or your chosen private folder.")
                 Field(command, "Codex executable on host") { command = it }
                 Sub("If SSH cannot find codex, the app also tries ~/.local/bin/codex. Enter an absolute path to override.")
             }
@@ -344,13 +395,15 @@ fun Context.openUrl(link: String) {
         }
         Button({
             val pin = if (address != original.address || port != original.port.toString() || reset) "" else original.fingerprint
-            app.open(original.copy(nickname = nickname.trim(), address = address, user = user.trim(), port = port.toInt(), root = read.trim(),
-                upload = upload.trim(), launcher = command.trim().ifBlank { "codex" }, imported = imported, fingerprint = pin,
+            app.open(original.copy(nickname = nickname.trim(), address = address, user = user.trim(), port = port.toInt(),
+                readable = read.settings(), upload = destination?.let(RemotePath::native).orEmpty(),
+                launcher = command.trim().ifBlank { "codex" }, imported = imported, fingerprint = pin,
                 legacyDeviceKey = original.legacyDeviceKey && !imported && pin.isNotBlank() && user.trim() == original.user),
                 secret.toByteArray())
             secret = ""
             close()
-        }, Modifier.fillMaxWidth(), enabled = address.isNotBlank() && user.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535) {
+        }, Modifier.fillMaxWidth(), enabled = address.isNotBlank() && user.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535 &&
+            read.error == null && uploadValid) {
             Text("Save and connect")
         }
     }

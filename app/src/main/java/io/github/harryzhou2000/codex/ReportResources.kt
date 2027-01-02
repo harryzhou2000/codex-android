@@ -2,11 +2,14 @@ package io.github.harryzhou2000.codex
 
 import kotlinx.coroutines.CancellationException
 
-internal fun Opened.manifestKey(path: String) = "manifest/${asset.digest}/${origin.substringBeforeLast('/', "")}/$path"
+internal val Opened.directory: String get() =
+    origin.substringBeforeLast('/', "").ifEmpty { if (origin.startsWith('/')) "/" else "" }
+
+internal fun Opened.manifestKey(path: String) = "manifest/${asset.digest}/$directory/$path"
 
 /** One sequential reader per open report. Link-only targets never enter this queue. */
 internal class ReportResources(private val state: SessionState, private val opened: Opened) {
-    private val dir = opened.origin.substringBeforeLast('/', "")
+    private val dir = opened.directory
     private val vault = state.vault
     private var remaining = minOf(vault.budget, 256L shl 20)
     private val loaded = mutableMapOf<String, Asset?>()

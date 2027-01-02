@@ -59,20 +59,20 @@ private fun decode(file: File, maxSide: Int): Bitmap? {
     return BitmapFactory.decodeFile(file.path, spec)
 }
 
-@Composable fun Picture(file: File, alt: String, full: Boolean, modifier: Modifier) {
+@Composable fun Picture(file: File, alt: String, full: Boolean, modifier: Modifier, thumbnail: Boolean = false) {
     var scale by remember(file) { mutableFloatStateOf(1f) }
     var x by remember(file) { mutableFloatStateOf(0f) }
     var y by remember(file) { mutableFloatStateOf(0f) }
     var failed by remember(file) { mutableStateOf(false) }
-    val image by produceState<Bitmap?>(null, file, full) {
-        value = withContext(Dispatchers.IO) { decode(file, if (full) 3072 else 480) }
+    val image by produceState<Bitmap?>(null, file, full, thumbnail) {
+        value = withContext(Dispatchers.IO) { decode(file, when { full -> 3072; thumbnail -> 256; else -> 480 }) }
         failed = value == null
     }
     val bmp = image
     if (bmp == null) Box(if (full) modifier else modifier.size(108.dp).background(colors.surfaceContainer),
         contentAlignment = Alignment.Center) {
         if (failed) Sub("Image unavailable") else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-    } else Image(bmp.asImageBitmap(), alt, if (!full) modifier
+    } else Image(bmp.asImageBitmap(), alt, if (thumbnail) modifier else if (!full) modifier
         .widthIn(max = 136.dp).heightIn(max = 112.dp)
         .aspectRatio((bmp.width.toFloat() / bmp.height).coerceIn(.64f, 2.2f))
         else modifier.pointerInput(file) {
@@ -296,7 +296,7 @@ internal val expandIcon = ImageVector.Builder("Expand", 24.dp, 24.dp, 24f, 24f).
         value = withContext(Dispatchers.Default) { Reader.page(text, opened.asset.mime == "text/markdown") }
     }
     val document = page ?: return
-    val dir = opened.origin.substringBeforeLast('/', "")
+    val dir = opened.directory
     val objects = remember(document) { document.resources.associateWith { CompletableDeferred<Asset?>() } }
     var count by remember { mutableIntStateOf(0) }
     var missing by remember { mutableIntStateOf(document.omitted) }
